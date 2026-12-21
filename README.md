@@ -1,6 +1,6 @@
 <div align="center">
 
-# FML Buddy (v1.0.1)
+# FML Buddy (v1.0.0)
 ### Malayalam Unicode ↔ FML Converter + 220+ Fonts Library for Premiere Pro & After Effects
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-purple.svg)](https://opensource.org/licenses/MIT)
