@@ -10,7 +10,8 @@
 
 export const EXTENSION_BUNDLE_ID = "com.fmlbuddy.com";
 export const MIN_ARCHIVE_BYTES = 65536;
-export const STALE_HASHED_ASSET_RE = /^main-[A-Za-z0-9_-]+\.(cjs|js|css|map)$/;
+/** Root-level files a user may add locally that are never part of a release package. */
+const PRESERVED_ROOT_FILES = [".debug"];
 
 export interface ReleaseAssetSelection {
   downloadUrl: string | null;
@@ -26,7 +27,8 @@ export interface ElevatedInstallSpec {
   stageDir: string;
   extDir: string;
   duplicateDirs: string[];
-  staleAssets: string[];
+  /** Files (relative to extDir) left over from the old version and absent in the new package. */
+  extraneousFiles: string[];
 }
 
 /**
@@ -160,9 +162,14 @@ export function isCepRuntime(): boolean {
 export function normalizeCepPath(rawPath: string, platform: string): string {
   if (!rawPath) return "";
   let p = rawPath;
-  try {
-    p = decodeURI(p);
-  } catch (e) {}
+  // CSInterface.getSystemPath() already returns a decoded plain path; only raw
+  // `file://` URIs from __adobe_cep__ are URI-encoded. Decoding twice would corrupt
+  // paths that legitimately contain '%' (e.g. a Windows username like "50%Off").
+  if (/^file:/i.test(p)) {
+    try {
+      p = decodeURI(p);
+    } catch (e) {}
+  }
   if (platform === "win32") {
     p = p.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "");
     p = p.replace(/\//g, "\\");
@@ -370,30 +377,82 @@ export function verifyStagedExtension(
 }
 
 /**
- * Computes stale Vite-hashed `main-*` assets inside `extDir/assets` that are absent in `stageDir/assets`.
+ * Lists every regular file under `rootDir` as a path relative to it (never follows symlinks).
  */
-export function getStaleHashedAssets(
+export function listRelativeFiles(fs: any, pathMod: any, rootDir: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, rel: string) => {
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (e) {
+      return;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const name = entries[i];
+      const full = pathMod.join(dir, name);
+      const relPath = rel ? pathMod.join(rel, name) : name;
+      let stat: any = null;
+      try {
+        stat = fs.lstatSync(full);
+      } catch (e) {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        walk(full, relPath);
+      } else {
+        out.push(relPath);
+      }
+    }
+  };
+  walk(rootDir, "");
+  return out;
+}
+
+/**
+ * Files present in the installed `extDir` that are not part of the new package in `stageDir`.
+ *
+ * Adobe CEP verifies a signed extension against META-INF/signatures.xml on load (Windows and
+ * macOS). Files left behind from the previous version (renamed Vite bundles, removed assets)
+ * can make the updated extension fail that check, so the installed folder must mirror the
+ * new package exactly. Comparison is case-insensitive because NTFS and default APFS are
+ * case-insensitive: a case-only rename must not delete the freshly copied file.
+ */
+export function getExtraneousFiles(
   fs: any,
   pathMod: any,
   stageDir: string,
   extDir: string
 ): string[] {
-  const dstAssets = pathMod.join(extDir, "assets");
-  const srcAssets = pathMod.join(stageDir, "assets");
-  if (!fs.existsSync(dstAssets) || !fs.existsSync(srcAssets)) return [];
-  try {
-    const keep = new Set<string>(fs.readdirSync(srcAssets));
-    const existing = fs.readdirSync(dstAssets);
-    const stale: string[] = [];
-    for (let i = 0; i < existing.length; i++) {
-      const name = existing[i];
-      if (STALE_HASHED_ASSET_RE.test(name) && !keep.has(name)) {
-        stale.push(name);
-      }
+  if (!fs.existsSync(extDir) || !fs.existsSync(stageDir)) return [];
+  const keep = new Set<string>(
+    listRelativeFiles(fs, pathMod, stageDir).map((p) => p.toLowerCase())
+  );
+  const preserved = PRESERVED_ROOT_FILES.map((p) => p.toLowerCase());
+  return listRelativeFiles(fs, pathMod, extDir).filter((rel) => {
+    const lower = rel.toLowerCase();
+    return !keep.has(lower) && preserved.indexOf(lower) === -1;
+  });
+}
+
+/**
+ * Removes extraneous files from `extDir` (unprivileged path). Throws on permission errors so
+ * the caller can retry the whole install with OS elevation.
+ */
+export function removeExtraneousFiles(
+  fs: any,
+  pathMod: any,
+  extDir: string,
+  relPaths: string[]
+): void {
+  for (let i = 0; i < relPaths.length; i++) {
+    const full = pathMod.join(extDir, relPaths[i]);
+    try {
+      fs.unlinkSync(full);
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") continue;
+      throw err;
     }
-    return stale;
-  } catch (e) {
-    return [];
   }
 }
 
@@ -525,7 +584,7 @@ export function buildWindowsElevatedCommands(
     src: spec.stageDir,
     dst: spec.extDir,
     dups: spec.duplicateDirs,
-    stale: spec.staleAssets,
+    extra: spec.extraneousFiles,
   });
   const payloadB64 = NodeBuffer.from(payloadJson, "utf8").toString("base64");
 
@@ -536,8 +595,8 @@ export function buildWindowsElevatedCommands(
     "if(-not (Test-Path -LiteralPath $d.dst)){New-Item -ItemType Directory -Path $d.dst -Force | Out-Null}",
     "& robocopy.exe $d.src $d.dst /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null",
     "if($LASTEXITCODE -ge 8){exit $LASTEXITCODE}",
-    "foreach($f in $d.stale){$p=Join-Path (Join-Path $d.dst 'assets') $f; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}}",
-    "foreach($dup in $d.dups){if((Test-Path -LiteralPath $dup) -and ($dup.ToLower() -ne $d.dst.ToLower())){$it=Get-Item -LiteralPath $dup -Force; if(-not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)){Remove-Item -LiteralPath $dup -Recurse -Force -ErrorAction SilentlyContinue}}}",
+    "foreach($f in @($d.extra)){if($f){$p=Join-Path $d.dst $f; if(Test-Path -LiteralPath $p -PathType Leaf){Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}}}",
+    "foreach($dup in @($d.dups)){if((Test-Path -LiteralPath $dup) -and ($dup.ToLower() -ne $d.dst.ToLower())){$it=Get-Item -LiteralPath $dup -Force; if(-not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)){Remove-Item -LiteralPath $dup -Recurse -Force -ErrorAction SilentlyContinue}}}",
     "if(-not (Test-Path -LiteralPath (Join-Path $d.dst 'CSXS\\manifest.xml'))){exit 4}",
     "if(-not (Test-Path -LiteralPath (Join-Path $d.dst 'main\\index.html'))){exit 5}",
     "exit 0",
@@ -547,7 +606,7 @@ export function buildWindowsElevatedCommands(
   const outerScript = [
     "$ErrorActionPreference='Stop'",
     `$sp=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${scriptPathB64}'))`,
-    "try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$sp) -Verb RunAs -Wait -PassThru; if($null -eq $p){exit 1}; exit $p.ExitCode } catch { Write-Error $_.Exception.Message; exit 1 }",
+    "try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',('\"' + $sp + '\"')) -Verb RunAs -Wait -PassThru; if($null -eq $p){exit 1}; $p.WaitForExit(); if($null -eq $p.ExitCode){exit 0}; exit $p.ExitCode } catch { Write-Error $_.Exception.Message; exit 1 }",
   ].join("; ");
 
   const outerEncoded = encodePowerShellCommand(outerScript, NodeBuffer);
@@ -583,9 +642,11 @@ export function buildMacElevatedAppleScript(
     `mkdir -p ${dstDir}`,
     `cp -Rf ${srcDot} ${dstDir}/`,
   ];
-  for (let i = 0; i < spec.staleAssets.length; i++) {
-    const stalePath = spec.extDir.replace(/\/+$/, "") + "/assets/" + spec.staleAssets[i];
-    commands.push(`rm -f ${shellQuotePosix(stalePath)}`);
+  for (let i = 0; i < spec.extraneousFiles.length; i++) {
+    const rel = String(spec.extraneousFiles[i] || "").replace(/^\/+/, "");
+    if (!rel || rel.split("/").indexOf("..") !== -1) continue;
+    const extraPath = spec.extDir.replace(/\/+$/, "") + "/" + rel;
+    commands.push(`rm -f ${shellQuotePosix(extraPath)}`);
   }
   for (let i = 0; i < spec.duplicateDirs.length; i++) {
     const dup = spec.duplicateDirs[i];
@@ -666,4 +727,120 @@ export function buildWindowsDownloadCommand(
     "$wc.DownloadFile($u,$d)",
   ].join("; ");
   return encodePowerShellCommand(script, NodeBuffer);
+}
+
+/**
+ * Downloads `url` to `destPath` with Node's `https` module (follows HTTPS-only redirects).
+ *
+ * Primary engine inside CEP: GitHub release downloads redirect from github.com to a
+ * storage host without CORS headers, which Chromium `fetch` from a `file://` panel can
+ * reject. Node's `https` is not subject to CORS and needs no external binary on either
+ * Windows or macOS. Uses only Node 8-compatible APIs (CEP 9+).
+ */
+export function downloadWithNodeHttps(
+  httpsMod: any,
+  urlMod: any,
+  fs: any,
+  url: string,
+  destPath: string,
+  onProgress: (received: number, total: number) => void,
+  idleTimeoutMs: number = 30000,
+  maxRedirects: number = 6
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let finished = false;
+    const fail = (err: any) => {
+      if (finished) return;
+      finished = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const request = (currentUrl: string, redirectsLeft: number) => {
+      if (!isAllowedUpdateUrl(currentUrl)) {
+        fail(new Error("Refusing to download update over a non-HTTPS URL."));
+        return;
+      }
+      let parsed: any = null;
+      if (typeof URL === "function") {
+        const u = new URL(currentUrl);
+        parsed = { protocol: u.protocol, hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search };
+      } else {
+        parsed = urlMod.parse(currentUrl);
+      }
+      const opts = Object.assign({}, parsed, {
+        method: "GET",
+        headers: { "User-Agent": "FML-Buddy-OTA", Accept: "application/octet-stream" },
+      });
+      let req: any = null;
+      try {
+        req = httpsMod.get(opts, (res: any) => {
+          const status = res.statusCode || 0;
+          const location = res.headers && res.headers.location;
+          if (status >= 300 && status < 400 && location) {
+            res.resume();
+            if (redirectsLeft <= 0) {
+              fail(new Error("Update download failed: too many redirects."));
+              return;
+            }
+            const nextUrl = typeof URL === "function"
+              ? new URL(String(location), currentUrl).toString()
+              : urlMod.resolve(currentUrl, location);
+            request(nextUrl, redirectsLeft - 1);
+            return;
+          }
+          if (status !== 200) {
+            res.resume();
+            fail(new Error(`HTTP ${status}: Download failed`));
+            return;
+          }
+          const contentType = String((res.headers && res.headers["content-type"]) || "").toLowerCase();
+          if (contentType.indexOf("text/html") !== -1) {
+            res.resume();
+            fail(new Error("Release URL returned an HTML webpage instead of a ZXP package."));
+            return;
+          }
+          const total = parseInt(String((res.headers && res.headers["content-length"]) || "0"), 10) || 0;
+          let received = 0;
+          const out = fs.createWriteStream(destPath);
+          res.on("data", (chunk: any) => {
+            received += chunk.length;
+            try { onProgress(received, total); } catch (e) {}
+          });
+          res.on("error", (e: any) => {
+            try { out.destroy(); } catch (x) {}
+            fail(e);
+          });
+          res.on("aborted", () => {
+            try { out.destroy(); } catch (x) {}
+            fail(new Error("Update download was interrupted."));
+          });
+          out.on("error", (e: any) => {
+            try { res.destroy(); } catch (x) {}
+            fail(e);
+          });
+          // 'close' fires after the file descriptor is released (important on Windows).
+          out.on("close", () => {
+            if (finished) return;
+            if (total > 0 && received !== total) {
+              fail(new Error(`Update download incomplete (${received} of ${total} bytes).`));
+              return;
+            }
+            finished = true;
+            resolve();
+          });
+          res.pipe(out);
+        });
+      } catch (e) {
+        fail(e);
+        return;
+      }
+      req.on("error", fail);
+      req.setTimeout(idleTimeoutMs, () => {
+        try { req.abort(); } catch (e) {}
+        fail(new Error(`Update download stalled for ${Math.round(idleTimeoutMs / 1000)}s.`));
+      });
+    };
+
+    request(url, maxRedirects);
+  });
 }

@@ -26,7 +26,7 @@ import {
   type HistoryItem,
 } from "./historyManager";
 import logoImg from "../assets/logo.png";
-import amarDpImg from "../assets/amar-dp.jpg";
+import amarFxMarkImg from "../assets/amar-fx-mark.svg";
 import "./main.scss";
 import { FML_FONTS, type FontItem } from "./fmlFontManifest";
 import packageJson from "../../../package.json";
@@ -45,7 +45,9 @@ import {
   isValidZipArchive,
   extractZipSafely,
   verifyStagedExtension,
-  getStaleHashedAssets,
+  getExtraneousFiles,
+  removeExtraneousFiles,
+  downloadWithNodeHttps,
   copyDirRecursive,
   findDuplicateExtensions,
   isPermissionError,
@@ -541,19 +543,36 @@ export const App: React.FC = () => {
   } | null>(null);
   const bulkCancelRef = useRef(false);
 
+  const isBrowserUpdatePreview =
+    typeof window !== "undefined" &&
+    !isCepRuntime() &&
+    new URLSearchParams(window.location.search).get("previewUpdateCard") === "1";
+
   // GitHub Version Control & Update state
-  const [updateStatus, setUpdateStatus] = useState<"idle" | "checking" | "latest" | "available" | "error">("idle");
+  const [updateStatus, setUpdateStatus] = useState<"idle" | "checking" | "latest" | "available" | "error">(
+    isBrowserUpdatePreview ? "available" : "idle"
+  );
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [latestVersion, setLatestVersion] = useState<string | null>(null);
-  const [updateDownloadUrl, setUpdateDownloadUrl] = useState<string | null>(null);
+  const [latestVersion, setLatestVersion] = useState<string | null>(isBrowserUpdatePreview ? "1.0.1" : null);
+  const [updateDownloadUrl, setUpdateDownloadUrl] = useState<string | null>(
+    isBrowserUpdatePreview ? `${GITHUB_REPO_URL}/releases` : null
+  );
   const [updateReleasePageUrl, setUpdateReleasePageUrl] = useState<string>(`${GITHUB_REPO_URL}/releases`);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
-  const [showUpdateCard, setShowUpdateCard] = useState<boolean>(false);
+  const [showUpdateCard, setShowUpdateCard] = useState<boolean>(isBrowserUpdatePreview);
   const [updateCardMode, setUpdateCardMode] = useState<"update_available" | "whats_new">("update_available");
   const [otaStep, setOtaStep] = useState<"idle" | "downloading" | "installing" | "complete" | "error">("idle");
   const [otaMessage, setOtaMessage] = useState<string>("");
-  const [updateKeyChanges, setUpdateKeyChanges] = useState<string[]>([]);
+  const [updateKeyChanges, setUpdateKeyChanges] = useState<string[]>(
+    isBrowserUpdatePreview
+      ? [
+          "Amar FX brand details & amarfx.vercel.app website integration",
+          "Hardened cross-platform in-place OTA updater with manifest verification",
+          "Faster conversion & Manglish IME typing with memoized caching",
+        ]
+      : []
+  );
 
   // Manglish IME State
   const [imeWordToken, setImeWordToken] = useState<ActiveWordToken | null>(null);
@@ -1058,6 +1077,7 @@ export const App: React.FC = () => {
 
   // Check for updates first on startup; show "What's New" only if no newer update preempts it.
   useEffect(() => {
+    if (isBrowserUpdatePreview) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       checkForUpdates(false).then((hasUpdate) => {
@@ -1855,87 +1875,129 @@ export const App: React.FC = () => {
           } catch (e) {}
         };
 
-        // 1. Resilient Multi-Engine Downloader (Fetch -> System Curl -> Windows PowerShell EncodedCommand)
+        // 1. Resilient Multi-Engine Downloader (Node https -> Fetch -> System Curl -> Windows PowerShell)
         let downloadedSuccessfully = false;
         let lastDownloadError: Error | null = null;
 
-        // Engine 1: Chromium Fetch with timeout, early stream error handler, backpressure & fd cleanup
-        removeTempFile();
+        // Engine 0: Node https (no CORS restrictions, no external binaries; Windows + macOS)
+        let httpsMod: any = null;
+        let urlMod: any = null;
         try {
-          const response = await withTimeout(fetch(updateDownloadUrl), 30000, "Update download connection");
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText || "Download failed"}`);
-          }
-          const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-          if (contentType.indexOf("text/html") !== -1) {
-            throw new Error("Release URL returned an HTML webpage instead of a ZXP package.");
-          }
-          const contentLength = response.headers.get("content-length");
-          const total = contentLength ? parseInt(contentLength, 10) : 0;
-
-          if (response.body && typeof response.body.getReader === "function") {
-            const reader = response.body.getReader();
-            const stream = fs.createWriteStream(tempZxpPath);
-            let streamErr: Error | null = null;
-            const onStreamError = (err: Error) => { streamErr = err; };
-            stream.on("error", onStreamError);
-            let received = 0;
-
-            try {
-              while (true) {
-                if (streamErr) throw streamErr;
-                const chunkRes = await withTimeout(reader.read(), 30000, "Update download stream");
-                if (chunkRes.done) break;
-                if (chunkRes.value) {
-                  received += chunkRes.value.length;
-                  const canContinue = stream.write(NodeBuffer.from(chunkRes.value));
-                  if (!canContinue) {
-                    await new Promise<void>((resDrain, rejDrain) => {
-                      const onDrain = () => {
-                        stream.removeListener("error", onWriteErr);
-                        resDrain();
-                      };
-                      const onWriteErr = (e: Error) => {
-                        stream.removeListener("drain", onDrain);
-                        rejDrain(e);
-                      };
-                      stream.once("drain", onDrain);
-                      stream.once("error", onWriteErr);
-                    });
-                  }
-                  if (total > 0) {
-                    const pct = Math.min(100, Math.round((received / total) * 100));
-                    setDownloadProgress(pct);
-                    setOtaMessage(`Downloading update... ${pct}%`);
-                  } else {
-                    setOtaMessage(`Downloading update... ${(received / (1024 * 1024)).toFixed(1)} MB`);
-                  }
+          httpsMod = cepRequire("https");
+          urlMod = cepRequire("url");
+        } catch (e) {}
+        if (httpsMod && urlMod) {
+          removeTempFile();
+          try {
+            let lastPct = -1;
+            let lastMbTenths = -1;
+            await downloadWithNodeHttps(httpsMod, urlMod, fs, updateDownloadUrl, tempZxpPath, (received, total) => {
+              if (total > 0) {
+                const pct = Math.min(100, Math.round((received / total) * 100));
+                if (pct !== lastPct) {
+                  lastPct = pct;
+                  setDownloadProgress(pct);
+                  setOtaMessage(`Downloading update... ${pct}%`);
+                }
+              } else {
+                const mbTenths = Math.floor(received / (1024 * 102.4));
+                if (mbTenths !== lastMbTenths) {
+                  lastMbTenths = mbTenths;
+                  setOtaMessage(`Downloading update... ${(mbTenths / 10).toFixed(1)} MB`);
                 }
               }
-              await new Promise<void>((resolve, reject) => {
-                if (streamErr) return reject(streamErr);
-                stream.once("error", reject);
-                stream.end(() => resolve());
-              });
-            } catch (streamLoopErr) {
-              try { reader.cancel(); } catch (e) {}
-              try { stream.destroy(); } catch (e) {}
-              throw streamLoopErr;
+            });
+            if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
+              downloadedSuccessfully = true;
+            } else {
+              throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
             }
-          } else {
-            const arrayBuffer = await withTimeout(response.arrayBuffer(), 120000, "Update download");
-            fs.writeFileSync(tempZxpPath, NodeBuffer.from(arrayBuffer));
+          } catch (nodeDlErr: any) {
+            removeTempFile();
+            console.warn("[FML Buddy] Node https download failed, trying fetch engine:", nodeDlErr);
+            lastDownloadError = nodeDlErr;
           }
+        }
 
-          if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
-            downloadedSuccessfully = true;
-          } else {
-            throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
-          }
-        } catch (fetchErr: any) {
+        // Engine 1: Chromium Fetch with timeout, early stream error handler, backpressure & fd cleanup
+        if (!downloadedSuccessfully) {
           removeTempFile();
-          console.warn("[FML Buddy] Fetch download failed, trying native curl engine:", fetchErr);
-          lastDownloadError = fetchErr;
+          try {
+            const response = await withTimeout(fetch(updateDownloadUrl), 30000, "Update download connection");
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}: ${response.statusText || "Download failed"}`);
+            }
+            const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+            if (contentType.indexOf("text/html") !== -1) {
+              throw new Error("Release URL returned an HTML webpage instead of a ZXP package.");
+            }
+            const contentLength = response.headers.get("content-length");
+            const total = contentLength ? parseInt(contentLength, 10) : 0;
+
+            if (response.body && typeof response.body.getReader === "function") {
+              const reader = response.body.getReader();
+              const stream = fs.createWriteStream(tempZxpPath);
+              let streamErr: Error | null = null;
+              const onStreamError = (err: Error) => { streamErr = err; };
+              stream.on("error", onStreamError);
+              let received = 0;
+
+              try {
+                while (true) {
+                  if (streamErr) throw streamErr;
+                  const chunkRes = await withTimeout(reader.read(), 30000, "Update download stream");
+                  if (chunkRes.done) break;
+                  if (chunkRes.value) {
+                    received += chunkRes.value.length;
+                    const canContinue = stream.write(NodeBuffer.from(chunkRes.value));
+                    if (!canContinue) {
+                      await new Promise<void>((resDrain, rejDrain) => {
+                        const onDrain = () => {
+                          stream.removeListener("error", onWriteErr);
+                          resDrain();
+                        };
+                        const onWriteErr = (e: Error) => {
+                          stream.removeListener("drain", onDrain);
+                          rejDrain(e);
+                        };
+                        stream.once("drain", onDrain);
+                        stream.once("error", onWriteErr);
+                      });
+                    }
+                    if (total > 0) {
+                      const pct = Math.min(100, Math.round((received / total) * 100));
+                      setDownloadProgress(pct);
+                      setOtaMessage(`Downloading update... ${pct}%`);
+                    } else {
+                      setOtaMessage(`Downloading update... ${(received / (1024 * 1024)).toFixed(1)} MB`);
+                    }
+                  }
+                }
+                await new Promise<void>((resolve, reject) => {
+                  if (streamErr) return reject(streamErr);
+                  stream.once("error", reject);
+                  stream.end(() => resolve());
+                });
+              } catch (streamLoopErr) {
+                try { reader.cancel(); } catch (e) {}
+                try { stream.destroy(); } catch (e) {}
+                throw streamLoopErr;
+              }
+            } else {
+              const arrayBuffer = await withTimeout(response.arrayBuffer(), 120000, "Update download");
+              fs.writeFileSync(tempZxpPath, NodeBuffer.from(arrayBuffer));
+            }
+
+            if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
+              downloadedSuccessfully = true;
+            } else {
+              throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
+            }
+          } catch (fetchErr: any) {
+            removeTempFile();
+            console.warn("[FML Buddy] Fetch download failed, trying native curl engine:", fetchErr);
+            lastDownloadError = fetchErr;
+          }
         }
 
         // Engine 2: System curl (curl.exe on Windows 10/11, curl on macOS)
@@ -2079,7 +2141,11 @@ export const App: React.FC = () => {
         const stagedManifest = verifyStagedExtension(fs, pathMod, stageDir, EXTENSION_BUNDLE_ID, latestVersion);
         const targetVer = stagedManifest.version || latestVersion;
 
-        const staleAssets = getStaleHashedAssets(fs, pathMod, stageDir, extDir);
+        // Only prune when extDir is verifiably this extension's own folder (never a shared root).
+        const existingManifest = readManifestInfo(fs, pathMod.join(extDir, "CSXS", "manifest.xml"));
+        const extraneousFiles = existingManifest.bundleId === EXTENSION_BUNDLE_ID
+          ? getExtraneousFiles(fs, pathMod, stageDir, extDir)
+          : [];
         const duplicateDirs = findDuplicateExtensions(
           fs,
           pathMod,
@@ -2094,10 +2160,7 @@ export const App: React.FC = () => {
         let needsElevation = false;
         try {
           copyDirRecursive(fs, pathMod, stageDir, extDir);
-          for (let i = 0; i < staleAssets.length; i++) {
-            const stalePath = pathMod.join(extDir, "assets", staleAssets[i]);
-            try { if (fs.existsSync(stalePath)) fs.unlinkSync(stalePath); } catch (e) {}
-          }
+          removeExtraneousFiles(fs, pathMod, extDir, extraneousFiles);
           for (let i = 0; i < duplicateDirs.length; i++) {
             try { removePathRecursive(fs, pathMod, duplicateDirs[i]); } catch (e) {}
           }
@@ -2122,7 +2185,7 @@ export const App: React.FC = () => {
             stageDir,
             extDir,
             duplicateDirs: remainingDuplicates.length > 0 ? remainingDuplicates : duplicateDirs,
-            staleAssets,
+            extraneousFiles,
           };
 
           if (platform === "win32") {
@@ -2701,7 +2764,7 @@ export const App: React.FC = () => {
                   <li className="notes-item">
                     <span className="notes-bullet">•</span>
                     <div className="notes-text">
-                      <strong>Updated Developer Details:</strong> Renamed developer identity to Amarshafan M, updated creator portfolio website (<a href="https://amarshafan.vercel.app/" target="_blank" rel="noreferrer" onClick={(e) => { e.preventDefault(); openExternalUrl("https://amarshafan.vercel.app/"); }}>amarshafan.vercel.app</a>), and refreshed social links.
+                      <strong>Updated Developer Details:</strong> Updated studio branding to Amar FX with official website (<a href="https://amarfx.vercel.app/" target="_blank" rel="noreferrer" onClick={(e) => { e.preventDefault(); openExternalUrl("https://amarfx.vercel.app/"); }}>amarfx.vercel.app</a>) and refreshed social links.
                     </div>
                   </li>
 
@@ -3461,16 +3524,16 @@ export const App: React.FC = () => {
               <div className="dev-profile-card">
                 <div className="dev-avatar">
                   <img
-                    src={amarDpImg}
-                    alt="Amarshafan M"
+                    src={amarFxMarkImg}
+                    alt="Amar FX"
                     className="dev-avatar-img"
                   />
                 </div>
                 <div className="dev-info">
-                  <h4>Amarshafan M</h4>
-                  <p className="dev-tagline">AI Vibe Coder &amp; Multimedia Technologist</p>
+                  <h4>Amar FX</h4>
+                  <p className="dev-tagline">Creative Tools &amp; Post-Production Studio · by Amarshafan M</p>
                   <p className="dev-description">
-                    Operating at the intersection of cinematic art and AI vibe coding. Amarshafan M delivers pro-level commercial video editing and creative tools.
+                    Operating at the intersection of cinematic art and AI vibe coding. Amar FX delivers pro-level commercial video editing and creative tools for Adobe Creative Cloud.
                   </p>
                 </div>
               </div>
@@ -3533,7 +3596,7 @@ export const App: React.FC = () => {
 
                 <div
                   className="dev-link-card website"
-                  onClick={() => openExternalUrl("https://amarshafan.vercel.app/")}
+                  onClick={() => openExternalUrl("https://amarfx.vercel.app/")}
                 >
                   <div className="link-left">
                     <div className="link-icon-wrap web">
@@ -3544,8 +3607,8 @@ export const App: React.FC = () => {
                       </svg>
                     </div>
                     <div className="link-meta">
-                      <span className="link-title">Portfolio Website</span>
-                      <span className="link-handle">amarshafan.vercel.app</span>
+                      <span className="link-title">Amar FX Website</span>
+                      <span className="link-handle">amarfx.vercel.app</span>
                     </div>
                   </div>
                   <div className="link-action">
