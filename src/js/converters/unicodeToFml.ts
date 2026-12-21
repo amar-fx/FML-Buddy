@@ -177,6 +177,23 @@ export const RATHEESH_MAP: Record<string, string> = {
   "൯": "9",
 };
 
+const NORM_MAP: Record<string, string> = {
+  "ണ്\u200D": "ൺ",
+  "ന്\u200D": "ൻ",
+  "ര്\u200D": "ർ",
+  "ല്\u200D": "ൽ",
+  "ള്\u200D": "ൾ",
+  "ക്\u200D": "ൿ",
+  "ൻ്റ": "ന്റ",
+  "ൻറ്": "ന്റ്",
+  "ൌ": "ൌ",
+};
+const NORM_REGEX = /ണ്\u200D|ന്\u200D|ര്\u200D|ല്\u200D|ള്\u200D|ക്\u200D|ൻ്റ|ൻറ്|ൌ/g;
+
+// Fast in-memory LRU cache for legacy FML conversions
+const FML_CACHE_LIMIT = 1000;
+const fmlConversionCache = new Map<string, string>();
+
 /**
  * Converts Unicode Malayalam to the Ratheesh ML-TT/Karthika legacy encoding.
  * The site's converter applies the same pre-base vowel and repham ordering.
@@ -184,19 +201,15 @@ export const RATHEESH_MAP: Record<string, string> = {
 export function unicodeToRatheeshLegacy(strText: string): string {
   if (!strText) return "";
 
-  // Normalize pasted text to the same canonical Malayalam forms expected by
-  // legacy font maps, including older ZWJ chillus and alternate au spelling.
+  const cached = fmlConversionCache.get(strText);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  // Single-pass normalization to canonical Malayalam forms expected by legacy font maps
   const text = strText
     .normalize("NFC")
-    .replace(/ണ്\u200D/g, "ൺ")
-    .replace(/ന്\u200D/g, "ൻ")
-    .replace(/ര്\u200D/g, "ർ")
-    .replace(/ല്\u200D/g, "ൽ")
-    .replace(/ള്\u200D/g, "ൾ")
-    .replace(/ക്\u200D/g, "ൿ")
-    .replace(/ൻ്റ/g, "ന്റ")
-    .replace(/ൻറ്/g, "ന്റ്")
-    .replace(/ൌ/g, "ൌ");
+    .replace(NORM_REGEX, (match) => NORM_MAP[match] || match);
 
   let ascii_text = "";
   let bRepham = 0;
@@ -295,6 +308,16 @@ export function unicodeToRatheeshLegacy(strText: string): string {
       bRepham = 0;
     }
   }
+
+  if (fmlConversionCache.size >= FML_CACHE_LIMIT) {
+    const iter = fmlConversionCache.keys();
+    for (let k = 0; k < 100; k++) {
+      const next = iter.next();
+      if (next.done) break;
+      fmlConversionCache.delete(next.value);
+    }
+  }
+  fmlConversionCache.set(strText, ascii_text);
 
   return ascii_text;
 }

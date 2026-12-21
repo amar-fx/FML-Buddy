@@ -63,13 +63,26 @@ if (!fs.existsSync(certPath)) {
   execSync(certCmd, { cwd: zxpBinDir, stdio: "inherit" });
 }
 
-// 6. Clean existing ZXP files
+// 6. Clean existing ZXP files & prepare clean release staging folder
+const stageDir = path.join(projectRoot, "dist", ".zxp-stage");
 [targetZxpPath, distZxpPath, rootZxpPath].forEach((p) => {
   if (fs.existsSync(p)) {
     try {
       fs.unlinkSync(p);
     } catch (e) {}
   }
+});
+if (fs.existsSync(stageDir)) {
+  fs.rmSync(stageDir, { recursive: true, force: true });
+}
+fs.cpSync(cepDir, stageDir, {
+  recursive: true,
+  filter: (src) => {
+    const base = path.basename(src);
+    if (base === ".DS_Store" || base === ".debug") return false;
+    if (base.endsWith(".map")) return false;
+    return true;
+  },
 });
 
 // 7. Sign the package
@@ -85,7 +98,7 @@ let signed = false;
 for (const tsa of tsaServers) {
   try {
     console.log(`⏱️  Attempting timestamp with TSA: ${tsa}`);
-    const signCmd = `"${zxpCmd}" -sign "${cepDir}" "${targetZxpPath}" "${certPath}" "${certPassword}" -tsa ${tsa}`;
+    const signCmd = `"${zxpCmd}" -sign "${stageDir}" "${targetZxpPath}" "${certPath}" "${certPassword}" -tsa ${tsa}`;
     execSync(signCmd, { cwd: zxpBinDir, stdio: "pipe" });
     signed = true;
     console.log("✅ Successfully signed with TSA timestamp!");
@@ -97,7 +110,7 @@ for (const tsa of tsaServers) {
 
 if (!signed) {
   console.log("⚡ Signing without TSA timestamp (offline mode)...");
-  const signOfflineCmd = `"${zxpCmd}" -sign "${cepDir}" "${targetZxpPath}" "${certPath}" "${certPassword}"`;
+  const signOfflineCmd = `"${zxpCmd}" -sign "${stageDir}" "${targetZxpPath}" "${certPath}" "${certPassword}"`;
   execSync(signOfflineCmd, { cwd: zxpBinDir, stdio: "inherit" });
   console.log("✅ Signed successfully!");
 }
@@ -106,10 +119,15 @@ if (!signed) {
 fs.copyFileSync(targetZxpPath, distZxpPath);
 fs.copyFileSync(targetZxpPath, rootZxpPath);
 
-// 9. Clean up temporary cert
+// 9. Clean up temporary cert & staging dir
 try {
   if (fs.existsSync(certPath)) {
     fs.unlinkSync(certPath);
+  }
+} catch (e) {}
+try {
+  if (fs.existsSync(stageDir)) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
   }
 } catch (e) {}
 

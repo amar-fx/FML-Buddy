@@ -38,6 +38,14 @@ const properties: (keyof CSSStyleDeclaration)[] = [
 ];
 
 let mirrorDiv: HTMLDivElement | null = null;
+let mirrorBeforeNode: Text | null = null;
+let mirrorSpan: HTMLSpanElement | null = null;
+
+let lastElement: HTMLTextAreaElement | null = null;
+let lastClientWidth = -1;
+let lastClientHeight = -1;
+let lastComputedFontSize = "";
+let cachedLineHeight = 20;
 
 export function getCaretCoordinates(
   element: HTMLTextAreaElement,
@@ -50,37 +58,59 @@ export function getCaretCoordinates(
   if (!mirrorDiv) {
     mirrorDiv = document.createElement("div");
     mirrorDiv.id = "fml-caret-position-mirror";
+    mirrorBeforeNode = document.createTextNode("");
+    mirrorSpan = document.createElement("span");
+    mirrorDiv.appendChild(mirrorBeforeNode);
+    mirrorDiv.appendChild(mirrorSpan);
+
+    const style = mirrorDiv.style;
+    style.whiteSpace = "pre-wrap";
+    style.wordWrap = "break-word";
+    style.position = "absolute";
+    style.visibility = "hidden";
+    style.top = "0px";
+    style.left = "-9999px";
+    style.pointerEvents = "none";
+
     document.body.appendChild(mirrorDiv);
   }
 
-  const style = mirrorDiv.style;
+  const currentWidth = element.clientWidth;
+  const currentHeight = element.clientHeight;
   const computed = window.getComputedStyle(element);
 
-  style.whiteSpace = "pre-wrap";
-  style.wordWrap = "break-word";
-  style.position = "absolute";
-  style.visibility = "hidden";
-  style.top = "0px";
-  style.left = "-9999px";
-  style.pointerEvents = "none";
+  // Only copy expensive CSS styles when element or dimensions change
+  if (
+    element !== lastElement ||
+    currentWidth !== lastClientWidth ||
+    currentHeight !== lastClientHeight ||
+    computed.fontSize !== lastComputedFontSize
+  ) {
+    const style = mirrorDiv.style;
+    properties.forEach((prop) => {
+      // @ts-ignore
+      style[prop] = computed[prop];
+    });
 
-  // Transfer relevant textarea styles
-  properties.forEach((prop) => {
-    // @ts-ignore
-    style[prop] = computed[prop];
-  });
+    cachedLineHeight =
+      parseInt(computed.lineHeight, 10) ||
+      parseInt(computed.fontSize, 10) * 1.4 ||
+      20;
 
-  mirrorDiv.textContent = element.value.substring(0, position);
+    lastElement = element;
+    lastClientWidth = currentWidth;
+    lastClientHeight = currentHeight;
+    lastComputedFontSize = computed.fontSize;
+  }
 
-  const span = document.createElement("span");
-  span.textContent = element.value.substring(position) || ".";
-  mirrorDiv.appendChild(span);
-
-  const lineHeight = parseInt(computed.lineHeight) || parseInt(computed.fontSize) * 1.4 || 20;
+  if (mirrorBeforeNode && mirrorSpan) {
+    mirrorBeforeNode.data = element.value.substring(0, position);
+    mirrorSpan.textContent = element.value.substring(position) || ".";
+  }
 
   const rect = element.getBoundingClientRect();
-  const spanOffsetLeft = span.offsetLeft;
-  const spanOffsetTop = span.offsetTop;
+  const spanOffsetLeft = mirrorSpan ? mirrorSpan.offsetLeft : 0;
+  const spanOffsetTop = mirrorSpan ? mirrorSpan.offsetTop : 0;
 
   const left = rect.left + spanOffsetLeft - element.scrollLeft;
   const top = rect.top + spanOffsetTop - element.scrollTop;
@@ -88,6 +118,6 @@ export function getCaretCoordinates(
   return {
     top,
     left,
-    height: lineHeight,
+    height: cachedLineHeight,
   };
 }

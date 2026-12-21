@@ -238,11 +238,21 @@ function isAtWordEnd(text: string, pos: number): boolean {
   return !isAlpha(text[pos]);
 }
 
+// Fast in-memory LRU word cache for transliteration
+const TRANSLIT_WORD_CACHE_LIMIT = 2000;
+const translitWordCache = new Map<string, string>();
+
 /**
  * Transliterates a single Manglish word into Malayalam Unicode.
  */
 export function transliterateWord(word: string): string {
   if (!word) return "";
+
+  const cached = translitWordCache.get(word);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   let result = "";
   let i = 0;
   let isWordStart = true;
@@ -343,8 +353,21 @@ export function transliterateWord(word: string): string {
     i++;
   }
 
+  if (translitWordCache.size >= TRANSLIT_WORD_CACHE_LIMIT) {
+    const iter = translitWordCache.keys();
+    for (let k = 0; k < 200; k++) {
+      const next = iter.next();
+      if (next.done) break;
+      translitWordCache.delete(next.value);
+    }
+  }
+  translitWordCache.set(word, result);
+
   return result;
 }
+
+const TRANSLIT_TEXT_CACHE_LIMIT = 500;
+const translitTextCache = new Map<string, string>();
 
 /**
  * Transliterates an entire block of text (preserving whitespace, punctuation, newlines, etc.)
@@ -352,8 +375,25 @@ export function transliterateWord(word: string): string {
 export function manglishToUnicode(text: string): string {
   if (!text) return "";
 
+  const cached = translitTextCache.get(text);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   // Split into tokens of alpha words and non-alpha delimiters
-  return text.replace(/[a-zA-Z~^]+/g, (match) => {
+  const result = text.replace(/[a-zA-Z~^]+/g, (match) => {
     return transliterateWord(match);
   });
+
+  if (translitTextCache.size >= TRANSLIT_TEXT_CACHE_LIMIT) {
+    const iter = translitTextCache.keys();
+    for (let k = 0; k < 50; k++) {
+      const next = iter.next();
+      if (next.done) break;
+      translitTextCache.delete(next.value);
+    }
+  }
+  translitTextCache.set(text, result);
+
+  return result;
 }

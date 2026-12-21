@@ -9,7 +9,7 @@ interface ImePopoverProps {
   onHoverIndex?: (index: number) => void;
 }
 
-export const ImePopover: React.FC<ImePopoverProps> = ({
+export const ImePopover: React.FC<ImePopoverProps> = React.memo(({
   candidates,
   selectedIndex,
   position,
@@ -58,6 +58,6 @@ export const ImePopover: React.FC<ImePopoverProps> = ({
       </div>
     </div>
   );
-};
+});
 
 export default ImePopover;

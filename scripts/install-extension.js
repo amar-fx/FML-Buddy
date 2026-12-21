@@ -154,16 +154,11 @@ if (isAlreadyLinked && isDevMode) {
     console.log(`      Source: ${sourceDistPath}`);
     console.log(`      Target: ${targetInstallPath}`);
 
-    if (isAlreadyLinked) {
-      console.log("      ✓ Target is currently symlinked to source project.");
-      console.log("      All files in dist/cep are immediately live in Adobe Premiere Pro!");
-    } else {
-      try {
-        fs.cpSync(sourceDistPath, targetInstallPath, { recursive: true });
-        console.log("      ✓ Files copied successfully!");
-      } catch (err) {
-        console.log("      Note on copy:", err.message);
-      }
+    try {
+      fs.cpSync(sourceDistPath, targetInstallPath, { recursive: true });
+      console.log("      ✓ Files copied successfully!");
+    } catch (err) {
+      console.log("      Note on copy:", err.message);
     }
   }
 }

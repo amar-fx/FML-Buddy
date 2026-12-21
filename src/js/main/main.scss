@@ -411,6 +411,17 @@ body,
     .btn-history span {
       display: none;
     }
+
+    .btn-update-pill {
+      height: 23px;
+      padding: 0 7px;
+      font-size: 10px;
+      gap: 4px;
+
+      .update-pill-prefix {
+        display: none;
+      }
+    }
   }
 
   @media (max-height: 350px) {
@@ -662,6 +673,13 @@ body,
         gap: 2px;
         backdrop-filter: blur(12px);
         animation: dropdownFadeIn 0.14s ease-out;
+
+        @media (max-width: 420px) {
+          left: 0;
+          right: auto;
+          min-width: 0;
+          width: min(210px, calc(100vw - 32px));
+        }
 
         .encoding-option {
           display: flex;
@@ -2569,7 +2587,8 @@ body,
       .update-dialog-title-row {
         display: flex;
         align-items: center;
-        gap: 8px;
+        flex-wrap: wrap;
+        gap: 4px 8px;
 
         h3 {
           font-size: 14.5px;
@@ -2761,8 +2780,15 @@ body,
         display: flex;
         align-items: center;
         justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 4px 8px;
         font-size: 11px;
         color: #cbd5e1;
+
+        .status-label {
+          min-width: 0;
+          overflow-wrap: anywhere;
+        }
 
         @media (max-width: 480px), (max-height: 480px) {
           font-size: 10px;
@@ -2772,6 +2798,7 @@ body,
           font-family: var(--font-mono);
           font-size: 10.5px;
           color: #a78bfa;
+          flex-shrink: 0;
         }
       }
 
@@ -3093,6 +3120,8 @@ body,
       display: inline-flex;
       align-items: center;
       gap: 8px;
+      min-width: 0;
+      flex: 1 1 auto;
 
       .item-icon {
         flex-shrink: 0;
@@ -3102,6 +3131,9 @@ body,
 
       .item-label {
         font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
     }
 
@@ -3110,6 +3142,7 @@ body,
       align-items: center;
       gap: 2.5px;
       margin-left: 12px;
+      flex-shrink: 0;
       vertical-align: middle;
 
       .keycap {

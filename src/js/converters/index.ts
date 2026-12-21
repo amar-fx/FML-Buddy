@@ -15,6 +15,9 @@ export interface ConversionResult {
   outputText: string;
 }
 
+const PIPELINE_CACHE_LIMIT = 500;
+const pipelineCache = new Map<string, ConversionResult>();
+
 /**
  * Executes full pipeline from Input -> [Unicode] -> Target Encoding.
  */
@@ -25,6 +28,12 @@ export function processConversion(
 ): ConversionResult {
   if (!input) {
     return { unicodeText: "", outputText: "" };
+  }
+
+  const cacheKey = `${mode}:${target}:${input}`;
+  const cached = pipelineCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
   }
 
   // Pasted Unicode Malayalam must not be sent through the Manglish parser,
@@ -53,7 +62,19 @@ export function processConversion(
       break;
   }
 
-  return { unicodeText, outputText };
+  const result: ConversionResult = { unicodeText, outputText };
+
+  if (pipelineCache.size >= PIPELINE_CACHE_LIMIT) {
+    const iter = pipelineCache.keys();
+    for (let k = 0; k < 50; k++) {
+      const next = iter.next();
+      if (next.done) break;
+      pipelineCache.delete(next.value);
+    }
+  }
+  pipelineCache.set(cacheKey, result);
+
+  return result;
 }
 
 export { manglishToUnicode, unicodeToFml, unicodeToMl, unicodeToRoman };

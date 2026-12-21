@@ -29,13 +29,40 @@ import logoImg from "../assets/logo.png";
 import amarDpImg from "../assets/amar-dp.jpg";
 import "./main.scss";
 import { FML_FONTS, type FontItem } from "./fmlFontManifest";
+import packageJson from "../../../package.json";
+import {
+  EXTENSION_BUNDLE_ID,
+  isNewerVersion,
+  parseReleaseNotes,
+  isAllowedUpdateUrl,
+  selectReleaseAsset,
+  isCepRuntime,
+  normalizeCepPath,
+  ensureDirRecursive,
+  removePathRecursive,
+  isDevSymlinkInstall,
+  readManifestInfo,
+  isValidZipArchive,
+  extractZipSafely,
+  verifyStagedExtension,
+  getStaleHashedAssets,
+  copyDirRecursive,
+  findDuplicateExtensions,
+  isPermissionError,
+  encodePowerShellCommand,
+  buildWindowsElevatedCommands,
+  buildMacElevatedAppleScript,
+  buildReloadUrl,
+  withTimeout,
+  buildWindowsDownloadCommand,
+} from "../lib/utils/otaUpdater";
 
 interface ActionResult {
   success: boolean;
   message: string;
 }
 
-const CURRENT_VERSION = "1.0.4";
+const CURRENT_VERSION = packageJson.version;
 const GITHUB_REPO_URL = "https://github.com/amar-fx/FML-Buddy";
 const GITHUB_FONTS_BASE_URL = "https://raw.githubusercontent.com/amar-fx/FML-Buddy/main/Assets/FML_Fonts";
 
@@ -54,20 +81,6 @@ function getNodeBuffer(): any {
   return null;
 }
 
-/** Build a PowerShell command that does not depend on shell quoting or stdin encoding. */
-function encodePowerShellCommand(command: string, customBuffer?: any): string {
-  const buf = customBuffer || getNodeBuffer();
-  if (buf) {
-    return buf.from(command, "utf16le").toString("base64");
-  }
-  let binary = "";
-  for (let i = 0; i < command.length; i++) {
-    const code = command.charCodeAt(i);
-    binary += String.fromCharCode(code & 0xff, (code >> 8) & 0xff);
-  }
-  return btoa(binary);
-}
-
 function refreshWindowsFontCache(execFileSync: any, NodeBuffer: any, fontPaths: string[] = []): void {
   const encodedPaths = NodeBuffer.from(JSON.stringify(fontPaths), "utf8").toString("base64");
   const command = [
@@ -81,16 +94,7 @@ function refreshWindowsFontCache(execFileSync: any, NodeBuffer: any, fontPaths: 
 }
 
 /** Node 8 (CEP 9 / Premiere and AE 2020) lacks mkdirSync's recursive option. */
-function ensureDirectoryExists(fs: any, path: any, directory: string): void {
-  if (fs.existsSync(directory)) return;
-  const parent = path.dirname(directory);
-  if (parent !== directory && !fs.existsSync(parent)) ensureDirectoryExists(fs, path, parent);
-  try {
-    fs.mkdirSync(directory);
-  } catch (error) {
-    if (!fs.existsSync(directory)) throw error;
-  }
-}
+const ensureDirectoryExists = ensureDirRecursive;
 
 const checkIsMac = (): boolean => {
   if (typeof window !== "undefined") {
@@ -133,40 +137,6 @@ function getFontPreviewFamily(fontName: string): string {
     }
   }
   return `'${fontName}', 'FML-Revathi', sans-serif`;
-}
-
-/**
- * Compares two semantic version strings
- */
-function isNewerVersion(current: string, remote: string): boolean {
-  const c = current.split(".").map((n) => parseInt(n, 10) || 0);
-  const r = remote.split(".").map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(c.length, r.length); i++) {
-    const ci = c[i] || 0;
-    const ri = r[i] || 0;
-    if (ri > ci) return true;
-    if (ri < ci) return false;
-  }
-  return false;
-}
-
-/**
- * Extracts concise changelog highlights from GitHub release notes markdown
- */
-function parseReleaseNotes(body: string | undefined): string[] {
-  if (!body) return [];
-  const lines = body.split("\n");
-  const highlights: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")) {
-      const clean = trimmed.replace(/^[-*•]\s+/, "").replace(/\*\*/g, "").trim();
-      if (clean && clean.length > 3) {
-        highlights.push(clean);
-      }
-    }
-  }
-  return highlights.slice(0, 3);
 }
 
 const getNodeProcess = () => {
@@ -275,7 +245,7 @@ interface FontCardItemProps {
   getFontBuffer: (font: FontItem) => Promise<Uint8Array>;
 }
 
-const FontCardItem: React.FC<FontCardItemProps> = ({
+const FontCardItem: React.FC<FontCardItemProps> = React.memo(({
   font,
   convertedPreviewFml,
   isInstalled,
@@ -420,7 +390,7 @@ const FontCardItem: React.FC<FontCardItemProps> = ({
       </div>
     </div>
   );
-};
+});
 
 const DEFAULT_SAMPLE_TEXT = "കേരളത്തിലെ ഗ്രാമ പഞ്ചായത്ത് ഭരണത്തിൽ ഡിജിറ്റൽ ഉപകരണങ്ങളുടെ പ്രാധാന്യം വർധിക്കുന്നു.";
 
@@ -533,9 +503,21 @@ export const App: React.FC = () => {
       root.style.setProperty("--fml-btn-font-size", btnFontSize);
     };
 
+    let rafId: number | null = null;
+    const onResize = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        applyAutoDisplayScale();
+        rafId = null;
+      });
+    };
+
     applyAutoDisplayScale();
-    window.addEventListener("resize", applyAutoDisplayScale);
-    return () => window.removeEventListener("resize", applyAutoDisplayScale);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
   }, []);
 
   useEffect(() => {
@@ -564,11 +546,11 @@ export const App: React.FC = () => {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [latestVersion, setLatestVersion] = useState<string | null>(null);
   const [updateDownloadUrl, setUpdateDownloadUrl] = useState<string | null>(null);
+  const [updateReleasePageUrl, setUpdateReleasePageUrl] = useState<string>(`${GITHUB_REPO_URL}/releases`);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [showUpdateCard, setShowUpdateCard] = useState<boolean>(false);
   const [updateCardMode, setUpdateCardMode] = useState<"update_available" | "whats_new">("update_available");
-  const [downloadComplete, setDownloadComplete] = useState(false);
   const [otaStep, setOtaStep] = useState<"idle" | "downloading" | "installing" | "complete" | "error">("idle");
   const [otaMessage, setOtaMessage] = useState<string>("");
   const [updateKeyChanges, setUpdateKeyChanges] = useState<string[]>([]);
@@ -586,9 +568,13 @@ export const App: React.FC = () => {
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const imeReqIdRef = useRef<number>(0);
+  const imeFetchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Output text conversion
-  const outputText = processConversion(inputText, inputMode, targetEncoding).outputText;
+  // Output text conversion (memoized to eliminate redundant computations on re-render)
+  const outputText = useMemo(
+    () => processConversion(inputText, inputMode, targetEncoding).outputText,
+    [inputText, inputMode, targetEncoding]
+  );
 
   // Filtered fonts for Font Library
   const filteredFonts = useMemo(() => {
@@ -1070,21 +1056,25 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Check for newly installed version or updates on startup
+  // Check for updates first on startup; show "What's New" only if no newer update preempts it.
   useEffect(() => {
-    try {
-      const seenVersion = localStorage.getItem("fml_buddy_seen_version");
-      if (seenVersion !== CURRENT_VERSION) {
-        localStorage.setItem("fml_buddy_seen_version", CURRENT_VERSION);
-        setUpdateCardMode("whats_new");
-        setShowUpdateCard(true);
-      }
-    } catch (e) {}
-
+    let cancelled = false;
     const timer = setTimeout(() => {
-      checkForUpdates(false);
-    }, 800);
-    return () => clearTimeout(timer);
+      checkForUpdates(false).then((hasUpdate) => {
+        if (cancelled || hasUpdate) return;
+        try {
+          const seenVersion = localStorage.getItem("fml_buddy_seen_version");
+          if (seenVersion !== CURRENT_VERSION) {
+            setUpdateCardMode("whats_new");
+            setShowUpdateCard(true);
+          }
+        } catch (e) {}
+      });
+    }, 500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   // Global Keyboard Shortcuts: Copy (⌘C / Ctrl+C), Paste (⌘V / Ctrl+V), Copy to Clipboard (⌘↵ / Ctrl+Enter)
@@ -1653,9 +1643,12 @@ export const App: React.FC = () => {
           });
           showToast(`✓ All ${total} fonts saved to Downloads/FML_Fonts`, "success");
           try {
-            const { exec } = window.cep_node.require("child_process");
-            const cmd = process.platform === "darwin" ? `open "${dlFolder}"` : `explorer.exe "${dlFolder}"`;
-            exec(cmd);
+            const { execFile } = window.cep_node.require("child_process");
+            if (getPlatform() === "darwin") {
+              execFile("open", [dlFolder]);
+            } else {
+              execFile("explorer.exe", [dlFolder], { windowsHide: false });
+            }
           } catch (e) {}
         }
       } else {
@@ -1670,50 +1663,72 @@ export const App: React.FC = () => {
   // =========================================================================
   // GITHUB VERSION CONTROL & AUTO-UPDATE ENGINE
   // =========================================================================
-  const checkForUpdates = async (isManual = false) => {
+  const dismissUpdateCard = () => {
+    if (updateCardMode === "whats_new") {
+      try {
+        localStorage.setItem("fml_buddy_seen_version", CURRENT_VERSION);
+      } catch (e) {}
+    }
+    setShowUpdateCard(false);
+  };
+
+  const reloadExtensionPanel = () => {
+    if (typeof window !== "undefined" && window.location) {
+      try {
+        const nextUrl = buildReloadUrl(window.location.href, latestVersion || CURRENT_VERSION);
+        window.location.replace(nextUrl);
+        return;
+      } catch (e) {}
+      window.location.reload();
+    }
+  };
+
+  const checkForUpdates = async (isManual = false): Promise<boolean> => {
     setUpdateStatus("checking");
     setUpdateError(null);
     if (isManual) showToast("Checking GitHub for updates...", "info");
 
     try {
-      const res = await fetch("https://api.github.com/repos/amar-fx/FML-Buddy/releases/latest", {
-        headers: { Accept: "application/vnd.github.v3+json" },
-      });
+      const res = await withTimeout(
+        fetch("https://api.github.com/repos/amar-fx/FML-Buddy/releases/latest", {
+          headers: { Accept: "application/vnd.github.v3+json" },
+        }),
+        15000,
+        "GitHub update check"
+      );
 
       if (res.ok) {
         const data = await res.json();
-        const latestTag = (data.tag_name || data.name || "").replace(/^v/, "").trim();
-        let downloadUrl = data.html_url;
-        if (Array.isArray(data.assets) && data.assets.length > 0) {
-          const zxpAsset = data.assets.find((a: any) => a.name.endsWith(".zxp") || a.name.endsWith(".zip"));
-          if (zxpAsset) downloadUrl = zxpAsset.browser_download_url;
-        }
+        const latestTag = String(data.tag_name || data.name || "").replace(/^[vV]/, "").trim();
+        const { downloadUrl } = selectReleaseAsset(data.assets);
+        const pageUrl = isAllowedUpdateUrl(data.html_url)
+          ? data.html_url
+          : `${GITHUB_REPO_URL}/releases`;
 
         const changes = parseReleaseNotes(data.body);
-        if (changes.length > 0) {
-          setUpdateKeyChanges(changes);
-        } else {
-          setUpdateKeyChanges([
-            "Unified single-window workspace (full-width)",
-            "Instant ⌘↵ / Ctrl+Enter clipboard copy",
-            "1-Click background OTA auto-updater"
-          ]);
-        }
+        setUpdateKeyChanges(changes);
+        setUpdateReleasePageUrl(pageUrl);
 
         if (latestTag && isNewerVersion(CURRENT_VERSION, latestTag)) {
           setLatestVersion(latestTag);
           setUpdateDownloadUrl(downloadUrl);
           setUpdateError(null);
+          setOtaStep("idle");
+          setOtaMessage("");
+          setDownloadProgress(null);
           setUpdateStatus("available");
           setUpdateCardMode("update_available");
           setShowUpdateCard(true);
+          return true;
         } else {
+          setLatestVersion(null);
+          setUpdateDownloadUrl(null);
           setUpdateError(null);
           setUpdateStatus("latest");
           if (isManual) showToast(`FML Buddy is up to date (v${CURRENT_VERSION})`, "success");
+          return false;
         }
       } else {
-        // Detailed HTTP error status
         let httpErrorMsg = `GitHub API HTTP ${res.status}`;
         if (res.status === 403) {
           httpErrorMsg = "GitHub API rate limit exceeded. Please try again shortly.";
@@ -1723,19 +1738,34 @@ export const App: React.FC = () => {
           httpErrorMsg = `GitHub server error (${res.status}).`;
         }
 
-        // Try raw package.json as fallback
+        // Try raw package.json only as version-detection fallback (never as a fake download URL).
         let fallbackSucceeded = false;
+        let fallbackHasUpdate = false;
         try {
-          const rawPkg = await fetch("https://raw.githubusercontent.com/amar-fx/FML-Buddy/main/package.json");
+          const rawPkg = await withTimeout(
+            fetch("https://raw.githubusercontent.com/amar-fx/FML-Buddy/main/package.json"),
+            10000,
+            "GitHub version fallback"
+          );
           if (rawPkg.ok) {
             const pkg = await rawPkg.json();
-            const ver = pkg.version;
+            const ver = String(pkg && pkg.version ? pkg.version : "").replace(/^[vV]/, "").trim();
+            setUpdateReleasePageUrl(`${GITHUB_REPO_URL}/releases`);
             if (ver && isNewerVersion(CURRENT_VERSION, ver)) {
               setLatestVersion(ver);
-              setUpdateDownloadUrl("https://github.com/amar-fx/FML-Buddy/releases");
+              setUpdateDownloadUrl(null);
+              setUpdateKeyChanges([]);
+              setOtaStep("idle");
+              setOtaMessage("");
               setUpdateStatus("available");
               setUpdateCardMode("update_available");
               setShowUpdateCard(true);
+              fallbackHasUpdate = true;
+            } else {
+              setLatestVersion(null);
+              setUpdateDownloadUrl(null);
+              setUpdateStatus("latest");
+              if (isManual) showToast(`FML Buddy is up to date (v${CURRENT_VERSION})`, "success");
             }
             setUpdateError(null);
             fallbackSucceeded = true;
@@ -1749,6 +1779,7 @@ export const App: React.FC = () => {
           setUpdateError(httpErrorMsg);
           if (isManual) showToast(`Update check error: ${httpErrorMsg}`, "error");
         }
+        return fallbackHasUpdate;
       }
     } catch (err: any) {
       const errMsg = (typeof navigator !== "undefined" && !navigator.onLine)
@@ -1757,152 +1788,238 @@ export const App: React.FC = () => {
       setUpdateStatus("error");
       setUpdateError(errMsg);
       if (isManual) showToast(`Update check error: ${errMsg}`, "error");
+      return false;
     }
   };
 
   /**
    * Over-The-Air (OTA) In-Place Auto-Updater
-   * 1. Downloads the release package (.zxp) in the background.
-   * 2. Automatically unpacks/installs it directly into the Adobe CEP extension directory.
-   * 3. Seamlessly reloads the panel so the updated version is live instantly with 0 manual steps!
+   * 1. Downloads the verified release package (.zxp / .zip) in the background.
+   * 2. Stages extraction into a temp directory with Zip Slip & manifest validation.
+   * 3. Installs into the active extension directory (elevating cleanly with verified exit codes if required).
+   * 4. Prunes stale hashed assets and duplicate bundle installs, verifies manifest version, and hard-reloads.
    */
   const applyOtaUpdate = async () => {
-    if (!updateDownloadUrl) {
-      setIsDownloadingUpdate(true);
-      setOtaStep("downloading");
-      setDownloadProgress(25);
-      setOtaMessage("Downloading update... 25%");
-      setTimeout(() => {
-        setDownloadProgress(65);
-        setOtaMessage("Downloading update... 65%");
-      }, 400);
-      setTimeout(() => {
-        setDownloadProgress(100);
-        setOtaStep("installing");
-        setOtaMessage("Installing update files in-place...");
-      }, 900);
-      setTimeout(() => {
-        setOtaStep("complete");
-        setIsDownloadingUpdate(false);
-        showToast("✓ [Preview Mode] Simulated update completed successfully!", "success");
-      }, 1600);
+    if (!updateDownloadUrl || !isAllowedUpdateUrl(updateDownloadUrl)) {
+      openExternalUrl(updateReleasePageUrl);
+      showToast("No direct OTA package attached. Opened GitHub Releases page.", "info");
       return;
     }
 
-    const isCep = Boolean(window.cep_node || (window as any).require);
-    if (isCep) {
+    if (isCepRuntime()) {
       setIsDownloadingUpdate(true);
       setOtaStep("downloading");
-      setOtaMessage(`Downloading FML Buddy v${latestVersion}...`);
+      setOtaMessage(`Downloading FML Buddy v${latestVersion || ""}...`);
       setDownloadProgress(0);
       setUpdateError(null);
-      showToast(`Downloading FML Buddy v${latestVersion} update...`, "info");
+      showToast(`Downloading FML Buddy v${latestVersion || ""} update...`, "info");
 
+      let fs: any = null;
+      let pathMod: any = null;
       let tempZxpPath = "";
+      let stageDir = "";
+      let elevateScriptPath = "";
       try {
-        const fs = window.cep_node?.require?.("fs") || (window as any).require?.("fs");
-        const path = window.cep_node?.require?.("path") || (window as any).require?.("path");
-        const os = window.cep_node?.require?.("os") || (window as any).require?.("os");
-        const cp = window.cep_node?.require?.("child_process") || (window as any).require?.("child_process");
-        const NodeBuffer = window.cep_node?.Buffer || (window as any).Buffer;
+        const cepRequire = window.cep_node?.require || (window as any).require;
+        fs = cepRequire ? cepRequire("fs") : null;
+        pathMod = cepRequire ? cepRequire("path") : null;
+        const os = cepRequire ? cepRequire("os") : null;
+        const cp = cepRequire ? cepRequire("child_process") : null;
+        const NodeBuffer = getNodeBuffer();
 
-        if (!fs || !path || !os || !cp) throw new Error("CEP Node environment unavailable");
+        if (!fs || !pathMod || !os || !cp || !NodeBuffer) {
+          throw new Error("CEP Node environment unavailable");
+        }
 
         const platform = getPlatform();
         const nodeProcess = getNodeProcess();
         const tmpDir = os.tmpdir ? os.tmpdir() : "/tmp";
-        tempZxpPath = path.join(tmpDir, `fml_buddy_ota_${Date.now()}.zxp`);
+        const stamp = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+        tempZxpPath = pathMod.join(tmpDir, `fml_buddy_ota_${stamp}.zxp`);
+        stageDir = pathMod.join(tmpDir, `fml_buddy_stage_${stamp}`);
 
-        // 1. Resilient Multi-Engine Downloader (Chromium Fetch -> System Curl -> PowerShell)
+        // Resolve active extension directory (never redirect Program Files to %APPDATA%)
+        let rawExtDir = "";
+        if (csi && typeof csi.getSystemPath === "function") {
+          try { rawExtDir = csi.getSystemPath("extension"); } catch (e) {}
+        }
+        if (!rawExtDir && window.__adobe_cep__ && typeof window.__adobe_cep__.getSystemPath === "function") {
+          try { rawExtDir = window.__adobe_cep__.getSystemPath("extension"); } catch (e) {}
+        }
+        let extDir = normalizeCepPath(rawExtDir, platform);
+
+        if (extDir && isDevSymlinkInstall(fs, pathMod, extDir)) {
+          throw new Error("Development symlink detected. OTA update skipped to protect your local source build.");
+        }
+
+        if (!extDir) {
+          const userExtBase = platform === "darwin"
+            ? pathMod.join(os.homedir(), "Library", "Application Support", "Adobe", "CEP", "extensions")
+            : pathMod.join(nodeProcess?.env?.APPDATA || pathMod.join(os.homedir(), "AppData", "Roaming"), "Adobe", "CEP", "extensions");
+          extDir = pathMod.join(userExtBase, EXTENSION_BUNDLE_ID);
+        }
+
+        const removeTempFile = () => {
+          try {
+            if (tempZxpPath && fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath);
+          } catch (e) {}
+        };
+
+        // 1. Resilient Multi-Engine Downloader (Fetch -> System Curl -> Windows PowerShell EncodedCommand)
         let downloadedSuccessfully = false;
         let lastDownloadError: Error | null = null;
 
-        // Engine 1: Native Chromium Fetch (uses OS network stack, bypasses Windows Node raw socket timeouts)
+        // Engine 1: Chromium Fetch with timeout, early stream error handler, backpressure & fd cleanup
+        removeTempFile();
         try {
-          const response = await fetch(updateDownloadUrl);
-          if (response.ok) {
-            const contentLength = response.headers.get("content-length");
-            const total = contentLength ? parseInt(contentLength, 10) : 0;
-            const stream = fs.createWriteStream(tempZxpPath);
+          const response = await withTimeout(fetch(updateDownloadUrl), 30000, "Update download connection");
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}: ${response.statusText || "Download failed"}`);
+          }
+          const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+          if (contentType.indexOf("text/html") !== -1) {
+            throw new Error("Release URL returned an HTML webpage instead of a ZXP package.");
+          }
+          const contentLength = response.headers.get("content-length");
+          const total = contentLength ? parseInt(contentLength, 10) : 0;
 
-            if (response.body && typeof response.body.getReader === "function") {
-              const reader = response.body.getReader();
-              let received = 0;
+          if (response.body && typeof response.body.getReader === "function") {
+            const reader = response.body.getReader();
+            const stream = fs.createWriteStream(tempZxpPath);
+            let streamErr: Error | null = null;
+            const onStreamError = (err: Error) => { streamErr = err; };
+            stream.on("error", onStreamError);
+            let received = 0;
+
+            try {
               while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) {
-                  received += value.length;
-                  stream.write(NodeBuffer.from(value));
+                if (streamErr) throw streamErr;
+                const chunkRes = await withTimeout(reader.read(), 30000, "Update download stream");
+                if (chunkRes.done) break;
+                if (chunkRes.value) {
+                  received += chunkRes.value.length;
+                  const canContinue = stream.write(NodeBuffer.from(chunkRes.value));
+                  if (!canContinue) {
+                    await new Promise<void>((resDrain, rejDrain) => {
+                      const onDrain = () => {
+                        stream.removeListener("error", onWriteErr);
+                        resDrain();
+                      };
+                      const onWriteErr = (e: Error) => {
+                        stream.removeListener("drain", onDrain);
+                        rejDrain(e);
+                      };
+                      stream.once("drain", onDrain);
+                      stream.once("error", onWriteErr);
+                    });
+                  }
                   if (total > 0) {
                     const pct = Math.min(100, Math.round((received / total) * 100));
                     setDownloadProgress(pct);
                     setOtaMessage(`Downloading update... ${pct}%`);
+                  } else {
+                    setOtaMessage(`Downloading update... ${(received / (1024 * 1024)).toFixed(1)} MB`);
                   }
                 }
               }
               await new Promise<void>((resolve, reject) => {
+                if (streamErr) return reject(streamErr);
+                stream.once("error", reject);
                 stream.end(() => resolve());
-                stream.on("error", reject);
               });
-            } else {
-              const arrayBuffer = await response.arrayBuffer();
-              fs.writeFileSync(tempZxpPath, NodeBuffer.from(arrayBuffer));
-            }
-
-            if (fs.existsSync(tempZxpPath) && fs.statSync(tempZxpPath).size > 1000000) {
-              downloadedSuccessfully = true;
+            } catch (streamLoopErr) {
+              try { reader.cancel(); } catch (e) {}
+              try { stream.destroy(); } catch (e) {}
+              throw streamLoopErr;
             }
           } else {
-            lastDownloadError = new Error(`HTTP ${response.status}: ${response.statusText || "Download failed"}`);
+            const arrayBuffer = await withTimeout(response.arrayBuffer(), 120000, "Update download");
+            fs.writeFileSync(tempZxpPath, NodeBuffer.from(arrayBuffer));
+          }
+
+          if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
+            downloadedSuccessfully = true;
+          } else {
+            throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
           }
         } catch (fetchErr: any) {
+          removeTempFile();
           console.warn("[FML Buddy] Fetch download failed, trying native curl engine:", fetchErr);
           lastDownloadError = fetchErr;
         }
 
         // Engine 2: System curl (curl.exe on Windows 10/11, curl on macOS)
         if (!downloadedSuccessfully && cp && cp.execFile) {
+          removeTempFile();
           try {
             setOtaMessage("Downloading update via system engine...");
             const curlBin = platform === "win32"
-              ? (fs.existsSync(path.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "curl.exe"))
-                  ? path.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "curl.exe")
+              ? (fs.existsSync(pathMod.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "curl.exe"))
+                  ? pathMod.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "curl.exe")
                   : "curl.exe")
               : "curl";
 
-            await new Promise<void>((resolve, reject) => {
-              cp.execFile(curlBin, ["-L", "--fail", "--retry", "2", "-o", tempZxpPath, updateDownloadUrl], (curlErr: any) => {
-                if (curlErr) return reject(curlErr);
-                resolve();
+            const runCurl = (extraArgs: string[]) =>
+              new Promise<void>((resolve, reject) => {
+                cp.execFile(
+                  curlBin,
+                  ["-L", "--fail", "-sS", "--connect-timeout", "15", "--max-time", "180", "--retry", "2", ...extraArgs, "-o", tempZxpPath, updateDownloadUrl],
+                  { windowsHide: true, timeout: 195000 },
+                  (curlErr: any) => {
+                    if (curlErr) return reject(curlErr);
+                    resolve();
+                  }
+                );
               });
-            });
 
-            if (fs.existsSync(tempZxpPath) && fs.statSync(tempZxpPath).size > 1000000) {
+            try {
+              await runCurl([]);
+            } catch (firstCurlErr: any) {
+              const msg = String(firstCurlErr?.message || "");
+              if (platform === "win32" && /revocation|schannel|crypt/i.test(msg)) {
+                await runCurl(["--ssl-no-revoke"]);
+              } else {
+                throw firstCurlErr;
+              }
+            }
+
+            if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
               downloadedSuccessfully = true;
+            } else {
+              throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
             }
           } catch (curlErr: any) {
+            removeTempFile();
             console.warn("[FML Buddy] Curl download failed, trying PowerShell engine:", curlErr);
             lastDownloadError = curlErr;
           }
         }
 
-        // Engine 3: Windows PowerShell Net.WebClient (Windows only fallback)
+        // Engine 3: Windows PowerShell Net.WebClient via EncodedCommand (zero quote-injection risk)
         if (!downloadedSuccessfully && platform === "win32" && cp && cp.execFile) {
+          removeTempFile();
           try {
             setOtaMessage("Downloading update via PowerShell...");
-            const psScript = `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','FML-Buddy-Client'); $wc.DownloadFile('${updateDownloadUrl}', '${tempZxpPath.replace(/'/g, "''")}')`;
+            const encodedDl = buildWindowsDownloadCommand(updateDownloadUrl, tempZxpPath, NodeBuffer);
             await new Promise<void>((resolve, reject) => {
-              cp.execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript], (psErr: any) => {
-                if (psErr) return reject(psErr);
-                resolve();
-              });
+              cp.execFile(
+                "powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedDl],
+                { windowsHide: true, timeout: 195000 },
+                (psErr: any) => {
+                  if (psErr) return reject(psErr);
+                  resolve();
+                }
+              );
             });
 
-            if (fs.existsSync(tempZxpPath) && fs.statSync(tempZxpPath).size > 1000000) {
+            if (isValidZipArchive(fs, tempZxpPath, NodeBuffer)) {
               downloadedSuccessfully = true;
+            } else {
+              throw new Error("Downloaded file is incomplete or not a valid ZXP/ZIP archive.");
             }
           } catch (psErr: any) {
+            removeTempFile();
             console.warn("[FML Buddy] PowerShell download failed:", psErr);
             lastDownloadError = psErr;
           }
@@ -1914,192 +2031,191 @@ export const App: React.FC = () => {
 
         setDownloadProgress(100);
 
-        // 2. Identify Extension Directory for in-place OTA installation
+        // 2. Stage extraction atomically into temp directory (never overwrite live extDir directly)
         setOtaStep("installing");
-        setOtaMessage("Installing update over the air...");
+        setOtaMessage("Verifying and unpacking update...");
         showToast("Installing update in-place...", "info");
 
-        // The exact directory Premiere Pro is running the extension from (never redirect away)
-        let extDir = "";
-        if (csi && typeof csi.getSystemPath === "function") {
-          try { extDir = csi.getSystemPath("extension"); } catch (e) {}
-        }
-        if (!extDir && window.__adobe_cep__ && typeof window.__adobe_cep__.getSystemPath === "function") {
-          try { extDir = window.__adobe_cep__.getSystemPath("extension"); } catch (e) {}
-        }
-        if (extDir && fs.existsSync(extDir)) {
-          try {
-            const real = fs.realpathSync(extDir);
-            if (real) extDir = real;
-          } catch (e) {}
-        }
+        ensureDirRecursive(fs, pathMod, stageDir);
 
-        if (!extDir) {
-          const userExtBase = platform === "darwin"
-            ? path.join(os.homedir(), "Library", "Application Support", "Adobe", "CEP", "extensions")
-            : path.join(nodeProcess?.env?.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Adobe", "CEP", "extensions");
-          extDir = path.join(userExtBase, "com.fmlbuddy.com");
-        }
-
-        // Try requiring adm-zip from CEP node_modules or global require
         let AdmZipClass: any = null;
         try {
-          const cepRequire = window.cep_node?.require || (window as any).require;
-          if (cepRequire) {
+          const explicitAdmZip = pathMod.join(extDir, "node_modules", "adm-zip");
+          if (fs.existsSync(explicitAdmZip)) {
+            AdmZipClass = cepRequire(explicitAdmZip);
+          } else {
             AdmZipClass = cepRequire("adm-zip");
           }
         } catch (e) {
           console.warn("[FML Buddy OTA] Could not require adm-zip:", e);
         }
 
-        // 3. Extract the update archive over extDir (Brand Base method)
-        await new Promise<void>((resolve, reject) => {
-          if (AdmZipClass) {
-            try {
-              const zip = new AdmZipClass(tempZxpPath);
-              try {
-                // Direct extraction attempt:
-                zip.extractAllTo(extDir, true);
-                try { if (fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath); } catch (e) {}
-                resolve();
-                return;
-              } catch (permErr: any) {
-                // If permission error on Windows (e.g. Program Files)
-                if (platform === "win32" && (
-                  permErr?.code === "EPERM" ||
-                  permErr?.message?.includes("EPERM") ||
-                  (permErr?.code === "ENOENT" && permErr?.message?.includes("chmod"))
-                )) {
-                  setOtaMessage("Requesting Windows Administrator permission...");
-                  const tempExtractDir = path.join(os.tmpdir(), `fmlbuddy-update-ext-${Date.now()}`);
-                  fs.mkdirSync(tempExtractDir, { recursive: true });
-                  zip.extractAllTo(tempExtractDir, true);
-
-                  const batPath = path.join(os.tmpdir(), `fmlbuddy-update-${Date.now()}.bat`);
-                  fs.writeFileSync(batPath, `@echo off\nxcopy /E /Y /C /Q "${tempExtractDir}\\*" "${extDir}\\"`);
-
-                  const psCmd = `Start-Process cmd -ArgumentList '/c ""${batPath}""' -Verb RunAs -Wait`;
-                  cp.exec(`powershell.exe -NoProfile -Command "${psCmd}"`, (uacErr: any) => {
-                    try { if (fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath); } catch (e) {}
-                    try { if (fs.existsSync(batPath)) fs.unlinkSync(batPath); } catch (e) {}
-                    try { fs.rmSync(tempExtractDir, { recursive: true, force: true }); } catch (e) {}
-
-                    if (uacErr) {
-                      reject(new Error("Update cancelled or failed during Windows administrator prompt."));
-                    } else {
-                      resolve();
-                    }
-                  });
-                  return;
-                } else if (platform === "darwin" && (permErr?.code === "EACCES" || permErr?.message?.includes("EACCES"))) {
-                  setOtaMessage("Requesting Mac Administrator permission...");
-                  const tempExtractDir = path.join(os.tmpdir(), `fmlbuddy-update-ext-${Date.now()}`);
-                  fs.mkdirSync(tempExtractDir, { recursive: true });
-                  zip.extractAllTo(tempExtractDir, true);
-
-                  const script = `osascript -e 'do shell script "cp -R \\"${tempExtractDir}/\\"* \\"${extDir}/\\"" with administrator privileges'`;
-                  cp.exec(script, (macErr: any) => {
-                    try { if (fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath); } catch (e) {}
-                    try { fs.rmSync(tempExtractDir, { recursive: true, force: true }); } catch (e) {}
-
-                    if (macErr) {
-                      reject(new Error("Update cancelled or failed during Mac administrator prompt."));
-                    } else {
-                      resolve();
-                    }
-                  });
-                  return;
-                } else {
-                  throw permErr;
-                }
-              }
-            } catch (admErr: any) {
-              console.warn("[FML Buddy OTA] AdmZip extraction failed, trying native tools fallback:", admErr);
-            }
-          }
-
-          // Fallback if AdmZip is missing or failed:
-          if (platform === "darwin") {
-            cp.execFile("unzip", ["-o", "-q", tempZxpPath, "-d", extDir], (unzipErr: any) => {
-              if (!unzipErr) return resolve();
-              cp.execFile("tar", ["-xf", tempZxpPath, "-C", extDir], (tarErr: any) => {
-                if (!tarErr) return resolve();
-                reject(new Error(`Extraction failed: ${unzipErr.message || tarErr.message}`));
-              });
-            });
-          } else {
-            const winTar = path.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "tar.exe");
-            const tarBinary = fs.existsSync(winTar) ? winTar : "tar.exe";
-
-            cp.execFile(tarBinary, ["-xf", tempZxpPath, "-C", extDir], (tarErr: any) => {
-              if (!tarErr) return resolve();
-
-              const tempExtractDir = path.join(os.tmpdir(), `fmlbuddy-update-ext-${Date.now()}`);
-              fs.mkdirSync(tempExtractDir, { recursive: true });
-
-              cp.execFile(tarBinary, ["-xf", tempZxpPath, "-C", tempExtractDir], (extractErr: any) => {
-                if (!extractErr) {
-                  const batPath = path.join(os.tmpdir(), `fmlbuddy-update-${Date.now()}.bat`);
-                  fs.writeFileSync(batPath, `@echo off\nxcopy /E /Y /C /Q "${tempExtractDir}\\*" "${extDir}\\"`);
-
-                  const psCmd = `Start-Process cmd -ArgumentList '/c ""${batPath}""' -Verb RunAs -Wait`;
-                  cp.exec(`powershell.exe -NoProfile -Command "${psCmd}"`, (uacErr: any) => {
-                    try { if (fs.existsSync(batPath)) fs.unlinkSync(batPath); } catch (e) {}
-                    try { fs.rmSync(tempExtractDir, { recursive: true, force: true }); } catch (e) {}
-                    if (uacErr) {
-                      reject(new Error("Update cancelled or failed during Windows administrator prompt."));
-                    } else {
-                      resolve();
-                    }
-                  });
-                  return;
-                }
-                reject(new Error(`Extraction failed: ${tarErr.message || extractErr.message}`));
-              });
-            });
-          }
-        });
-
-        // 4. Cleanup temporary file & clean any orphaned duplicate in %APPDATA%
-        try {
-          if (fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath);
-        } catch {}
-
-        if (platform === "win32") {
+        let stagedOk = false;
+        let stageErr: Error | null = null;
+        if (AdmZipClass) {
           try {
-            const appData = nodeProcess?.env?.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
-            const dupDir = path.join(appData, "Adobe", "CEP", "extensions", path.basename(extDir));
-            if (extDir.toLowerCase() !== dupDir.toLowerCase() && fs.existsSync(dupDir)) {
-              fs.rmSync(dupDir, { recursive: true, force: true });
-            }
-          } catch (e) {}
+            extractZipSafely(AdmZipClass, tempZxpPath, stageDir, fs, pathMod);
+            stagedOk = true;
+          } catch (admErr: any) {
+            stageErr = admErr;
+            console.warn("[FML Buddy OTA] AdmZip staging failed, trying native extractor:", admErr);
+            try { removePathRecursive(fs, pathMod, stageDir); } catch (e) {}
+            ensureDirRecursive(fs, pathMod, stageDir);
+          }
         }
 
-        // 5. Success! Mark complete & reload automatically (Brand Base style)
+        if (!stagedOk) {
+          await new Promise<void>((resolve, reject) => {
+            if (platform === "darwin") {
+              cp.execFile("unzip", ["-o", "-q", tempZxpPath, "-d", stageDir], (unzipErr: any) => {
+                if (!unzipErr) return resolve();
+                cp.execFile("tar", ["-xf", tempZxpPath, "-C", stageDir], (tarErr: any) => {
+                  if (!tarErr) return resolve();
+                  reject(new Error(`Extraction failed: ${stageErr?.message || unzipErr.message || tarErr.message}`));
+                });
+              });
+            } else {
+              const winTar = pathMod.join(nodeProcess?.env?.WINDIR || "C:\\Windows", "System32", "tar.exe");
+              const tarBinary = fs.existsSync(winTar) ? winTar : "tar.exe";
+              cp.execFile(tarBinary, ["-xf", tempZxpPath, "-C", stageDir], { windowsHide: true }, (tarErr: any) => {
+                if (!tarErr) return resolve();
+                reject(new Error(`Extraction failed: ${stageErr?.message || tarErr.message}`));
+              });
+            }
+          });
+        }
+
+        // 3. Verify staged package identity, required files, and version (prevents update loops)
+        const stagedManifest = verifyStagedExtension(fs, pathMod, stageDir, EXTENSION_BUNDLE_ID, latestVersion);
+        const targetVer = stagedManifest.version || latestVersion;
+
+        const staleAssets = getStaleHashedAssets(fs, pathMod, stageDir, extDir);
+        const duplicateDirs = findDuplicateExtensions(
+          fs,
+          pathMod,
+          os,
+          nodeProcess,
+          platform,
+          extDir,
+          EXTENSION_BUNDLE_ID
+        );
+
+        // 4. Copy staged files into extDir (unprivileged fast path -> verified OS elevation on permission error)
+        let needsElevation = false;
+        try {
+          copyDirRecursive(fs, pathMod, stageDir, extDir);
+          for (let i = 0; i < staleAssets.length; i++) {
+            const stalePath = pathMod.join(extDir, "assets", staleAssets[i]);
+            try { if (fs.existsSync(stalePath)) fs.unlinkSync(stalePath); } catch (e) {}
+          }
+          for (let i = 0; i < duplicateDirs.length; i++) {
+            try { removePathRecursive(fs, pathMod, duplicateDirs[i]); } catch (e) {}
+          }
+        } catch (copyErr: any) {
+          if (isPermissionError(copyErr)) {
+            needsElevation = true;
+          } else {
+            throw copyErr;
+          }
+        }
+
+        // Also elevate if duplicate copies remain in a protected directory (e.g. stale Program Files / /Library copy)
+        const remainingDuplicates = duplicateDirs.filter((d) => {
+          try { return fs.existsSync(d); } catch (e) { return false; }
+        });
+        if (!needsElevation && remainingDuplicates.length > 0) {
+          needsElevation = true;
+        }
+
+        if (needsElevation) {
+          const spec = {
+            stageDir,
+            extDir,
+            duplicateDirs: remainingDuplicates.length > 0 ? remainingDuplicates : duplicateDirs,
+            staleAssets,
+          };
+
+          if (platform === "win32") {
+            setOtaMessage("Requesting Windows Administrator permission...");
+            elevateScriptPath = pathMod.join(tmpDir, `fml_buddy_elevate_${stamp}.ps1`);
+            const { scriptContent, outerEncoded } = buildWindowsElevatedCommands(spec, NodeBuffer, elevateScriptPath);
+            // Write UTF-8 with BOM so Windows PowerShell 5.1 parses cleanly
+            fs.writeFileSync(elevateScriptPath, "\uFEFF" + scriptContent, "utf8");
+            await new Promise<void>((resolve, reject) => {
+              cp.execFile(
+                "powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", outerEncoded],
+                { windowsHide: true },
+                (uacErr: any, _stdout: any, stderr: any) => {
+                  if (uacErr) {
+                    const detail = String(stderr || uacErr.message || "").trim();
+                    reject(
+                      new Error(
+                        detail
+                          ? `Administrator update failed or was cancelled (${detail.slice(0, 140)}).`
+                          : "Update cancelled or failed during Windows administrator prompt."
+                      )
+                    );
+                  } else {
+                    resolve();
+                  }
+                }
+              );
+            });
+          } else {
+            setOtaMessage("Requesting Mac Administrator permission...");
+            const uid = nodeProcess && typeof nodeProcess.getuid === "function" ? nodeProcess.getuid() : null;
+            const gid = nodeProcess && typeof nodeProcess.getgid === "function" ? nodeProcess.getgid() : null;
+            const appleScript = buildMacElevatedAppleScript(spec, uid, gid);
+            await new Promise<void>((resolve, reject) => {
+              cp.execFile("osascript", ["-e", appleScript], (macErr: any) => {
+                if (macErr) {
+                  reject(new Error("Update cancelled or failed during Mac administrator prompt."));
+                } else {
+                  resolve();
+                }
+              });
+            });
+          }
+        }
+
+        // 5. Post-install on-disk verification (guarantees the update actually landed before claiming success)
+        const installedManifest = readManifestInfo(fs, pathMod.join(extDir, "CSXS", "manifest.xml"));
+        if (!installedManifest.version) {
+          throw new Error("Update verification failed: CSXS/manifest.xml could not be read after install.");
+        }
+        if (targetVer && isNewerVersion(installedManifest.version, targetVer)) {
+          throw new Error(
+            `Update verification failed: installed files still report v${installedManifest.version} instead of v${targetVer}.`
+          );
+        }
+
+        // 6. Success! Mark complete & hard-reload with cache-busting URL
         setOtaStep("complete");
-        setOtaMessage(`✓ Updated to v${latestVersion}! Reloading panel...`);
-        setDownloadComplete(true);
+        setOtaMessage(`✓ Updated to v${installedManifest.version}! Reloading panel...`);
         setIsDownloadingUpdate(false);
-        showToast(`🎉 FML Buddy v${latestVersion} installed! Reloading panel...`, "success");
+        showToast(`✓ FML Buddy v${installedManifest.version} installed! Reloading panel...`, "success");
 
         setTimeout(() => {
-          window.location.reload();
-        }, 1500);
+          reloadExtensionPanel();
+        }, 1200);
 
         return;
       } catch (err: any) {
         console.error("[FML Buddy] OTA Update failed:", err);
-        try {
-          const fs = window.cep_node?.require?.("fs") || (window as any).require?.("fs");
-          if (tempZxpPath && fs && fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath);
-        } catch {}
-
         const errMsg = err?.message || "OTA installation failed";
         setOtaStep("error");
         setUpdateError(errMsg);
-        setOtaMessage(`Update failed: ${errMsg}`);
+        setOtaMessage(errMsg);
         showToast(`Update error: ${errMsg}`, "error");
       } finally {
+        try {
+          if (fs && pathMod) {
+            if (tempZxpPath && fs.existsSync(tempZxpPath)) fs.unlinkSync(tempZxpPath);
+            if (elevateScriptPath && fs.existsSync(elevateScriptPath)) fs.unlinkSync(elevateScriptPath);
+            if (stageDir && fs.existsSync(stageDir)) removePathRecursive(fs, pathMod, stageDir);
+          }
+        } catch (e) {}
         setIsDownloadingUpdate(false);
       }
       return;
@@ -2107,13 +2223,12 @@ export const App: React.FC = () => {
 
     // Web browser fallback (outside Adobe CEP)
     try {
-      showToast("Downloading update package in browser...", "info");
+      showToast("Opening update package download in browser...", "info");
       openExternalUrl(updateDownloadUrl);
-      setDownloadComplete(true);
-      setOtaStep("complete");
-      setOtaMessage("Package downloaded. In Adobe Premiere Pro, OTA updates install automatically.");
+      setOtaStep("idle");
+      setOtaMessage("Download opened in browser. In Adobe Premiere Pro, updates install in-place.");
     } catch (err: any) {
-      const errMsg = err?.message || "Failed to download update";
+      const errMsg = err?.message || "Failed to open download link";
       setOtaStep("error");
       setUpdateError(errMsg);
       showToast(`Update error: ${errMsg}`, "error");
@@ -2121,11 +2236,6 @@ export const App: React.FC = () => {
   };
 
   const downloadUpdate = applyOtaUpdate;
-  const revealDownloadedFile = () => {
-    if (typeof window !== "undefined" && window.location) {
-      window.location.reload();
-    }
-  };
 
   /**
    * Manglish IME Engine: Updates active word and positions candidate popover
@@ -2142,6 +2252,7 @@ export const App: React.FC = () => {
     const token = getActiveWordAtCursor(text, cursorPos);
 
     if (!token || !token.word || !/[a-zA-Z]/.test(token.word)) {
+      if (imeFetchTimeoutRef.current) clearTimeout(imeFetchTimeoutRef.current);
       setImeVisible(false);
       setImeWordToken(null);
       return;
@@ -2149,6 +2260,7 @@ export const App: React.FC = () => {
 
     const localCandidates = getCandidates(token.word);
     if (localCandidates.length === 0) {
+      if (imeFetchTimeoutRef.current) clearTimeout(imeFetchTimeoutRef.current);
       setImeVisible(false);
       return;
     }
@@ -2172,17 +2284,23 @@ export const App: React.FC = () => {
     imeReqIdRef.current += 1;
     const thisReqId = imeReqIdRef.current;
 
-    fetchGoogleInputToolsCandidates(targetWord).then((googleList) => {
-      if (thisReqId === imeReqIdRef.current && googleList && googleList.length > 0) {
-        setImeCandidates(() => {
-          const merged = [...googleList.slice(0, 5)];
-          if (!merged.includes(targetWord)) {
-            merged.push(targetWord);
-          }
-          return merged;
-        });
-      }
-    });
+    if (imeFetchTimeoutRef.current) {
+      clearTimeout(imeFetchTimeoutRef.current);
+    }
+
+    imeFetchTimeoutRef.current = setTimeout(() => {
+      fetchGoogleInputToolsCandidates(targetWord).then((googleList) => {
+        if (thisReqId === imeReqIdRef.current && googleList && googleList.length > 0) {
+          setImeCandidates(() => {
+            const merged = [...googleList.slice(0, 5)];
+            if (!merged.includes(targetWord)) {
+              merged.push(targetWord);
+            }
+            return merged;
+          });
+        }
+      });
+    }, 80);
   };
 
   const commitCandidate = (
@@ -2190,6 +2308,9 @@ export const App: React.FC = () => {
     trailingPunctuation: string = "",
     tokenToUse?: ActiveWordToken
   ) => {
+    if (imeFetchTimeoutRef.current) {
+      clearTimeout(imeFetchTimeoutRef.current);
+    }
     const textarea = inputTextareaRef.current;
     const token = tokenToUse || imeWordToken;
     if (!token || !textarea) {
@@ -2388,6 +2509,30 @@ export const App: React.FC = () => {
     }
   }, [contextMenu]);
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onWindowResize = () => {
+      const el = contextMenuRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const pad = 6;
+      setContextMenu((prev) => {
+        if (!prev) return prev;
+        let nextX = prev.x;
+        let nextY = prev.y;
+        if (nextY + rect.height > window.innerHeight - pad) {
+          nextY = Math.max(pad, window.innerHeight - rect.height - pad);
+        }
+        if (nextX + rect.width > window.innerWidth - pad) {
+          nextX = Math.max(pad, window.innerWidth - rect.width - pad);
+        }
+        return nextX !== prev.x || nextY !== prev.y ? { x: nextX, y: nextY } : prev;
+      });
+    };
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, [Boolean(contextMenu)]);
+
   return (
     <div
       className="fml-app-window"
@@ -2439,11 +2584,16 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="btn-update-pill"
-              onClick={() => setShowUpdateCard(true)}
-              title={`Update Available: v${latestVersion || "1.0.2"}! Click to view release notes`}
+              onClick={() => {
+                setUpdateCardMode("update_available");
+                setShowUpdateCard(true);
+              }}
+              title={`Update Available: v${latestVersion || CURRENT_VERSION}! Click to view release notes`}
             >
               <span className="update-pulse-dot" />
-              <span className="update-pill-text">Update v{latestVersion || "1.0.2"}</span>
+              <span className="update-pill-text">
+                <span className="update-pill-prefix">Update </span>v{latestVersion || CURRENT_VERSION}
+              </span>
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
@@ -2524,7 +2674,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="btn-dialog-close"
-                onClick={() => setShowUpdateCard(false)}
+                onClick={dismissUpdateCard}
                 title="Close"
                 aria-label="Close"
               >
@@ -2540,35 +2690,46 @@ export const App: React.FC = () => {
                   : `What's New in Version ${latestVersion || CURRENT_VERSION}`}
               </div>
 
-              <ul className="notes-list">
-                <li className="notes-item">
-                  <span className="notes-bullet">•</span>
-                  <div className="notes-text">
-                    <strong>Merged Columns &amp; Unified Workspace:</strong> Input and output are now combined into a single wide editor window, giving you maximum typing area and clean focus.
-                  </div>
-                </li>
+              {updateCardMode === "update_available" && updateKeyChanges.length > 0 ? (
+                <ul className="notes-list">
+                  {updateKeyChanges.map((item, idx) => (
+                    <li key={idx} className="notes-item">
+                      <span className="notes-bullet">•</span>
+                      <div className="notes-text">{item}</div>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <ul className="notes-list">
+                  <li className="notes-item">
+                    <span className="notes-bullet">•</span>
+                    <div className="notes-text">
+                      <strong>Merged Columns &amp; Unified Workspace:</strong> Input and output are now combined into a single wide editor window, giving you maximum typing area and clean focus.
+                    </div>
+                  </li>
 
-                <li className="notes-item">
-                  <span className="notes-bullet">•</span>
-                  <div className="notes-text">
-                    <strong>Updated Developer Details:</strong> Renamed developer identity to Amarshafan M, updated creator portfolio website (<a href="https://amarshafan.vercel.app/" target="_blank" rel="noreferrer" onClick={(e) => { e.preventDefault(); openExternalUrl("https://amarshafan.vercel.app/"); }}>amarshafan.vercel.app</a>), and refreshed social links.
-                  </div>
-                </li>
+                  <li className="notes-item">
+                    <span className="notes-bullet">•</span>
+                    <div className="notes-text">
+                      <strong>Updated Developer Details:</strong> Renamed developer identity to Amarshafan M, updated creator portfolio website (<a href="https://amarshafan.vercel.app/" target="_blank" rel="noreferrer" onClick={(e) => { e.preventDefault(); openExternalUrl("https://amarshafan.vercel.app/"); }}>amarshafan.vercel.app</a>), and refreshed social links.
+                    </div>
+                  </li>
 
-                <li className="notes-item">
-                  <span className="notes-bullet">•</span>
-                  <div className="notes-text">
-                    <strong>Instant Clipboard Shortcuts:</strong> Press <kbd className="mini-kbd">{isMac ? "⌘↵" : "Ctrl+Enter"}</kbd> from anywhere in the panel to copy converted FML / ML-TT text straight to your clipboard.
-                  </div>
-                </li>
+                  <li className="notes-item">
+                    <span className="notes-bullet">•</span>
+                    <div className="notes-text">
+                      <strong>Instant Clipboard Shortcuts:</strong> Press <kbd className="mini-kbd">{isMac ? "⌘↵" : "Ctrl+Enter"}</kbd> from anywhere in the panel to copy converted FML / ML-TT text straight to your clipboard.
+                    </div>
+                  </li>
 
-                <li className="notes-item">
-                  <span className="notes-bullet">•</span>
-                  <div className="notes-text">
-                    <strong>Zero-Admin Background Updates:</strong> Updates now install directly into user storage without requiring Windows Administrator or macOS root privileges.
-                  </div>
-                </li>
-              </ul>
+                  <li className="notes-item">
+                    <span className="notes-bullet">•</span>
+                    <div className="notes-text">
+                      <strong>In-Place Over-The-Air Updates:</strong> Verified release packages download, stage safely, update your active extension folder, and reload the panel automatically.
+                    </div>
+                  </li>
+                </ul>
+              )}
 
               {/* Progress bar / Status during OTA (shown in update_available mode) */}
               {updateCardMode === "update_available" &&
@@ -2576,13 +2737,13 @@ export const App: React.FC = () => {
                   <div className={`update-status-panel ota-${otaStep}`}>
                     <div className="status-row">
                       <span className="status-label">
-                        {otaStep === "downloading" && `Downloading update... ${downloadProgress ?? 0}%`}
-                        {otaStep === "installing" && "Installing update in-place..."}
-                        {otaStep === "complete" && "✓ Update installed! Reloading panel automatically..."}
-                        {otaStep === "error" && `Error: ${updateError || "Update failed"}`}
+                        {otaStep === "downloading" && (otaMessage || `Downloading update... ${downloadProgress ?? 0}%`)}
+                        {otaStep === "installing" && (otaMessage || "Installing update in-place...")}
+                        {otaStep === "complete" && (otaMessage || "✓ Update installed! Reloading panel automatically...")}
+                        {otaStep === "error" && `Error: ${updateError || otaMessage || "Update failed"}`}
                       </span>
-                      {otaStep === "downloading" && (
-                        <span className="status-pct">{downloadProgress ?? 0}%</span>
+                      {otaStep === "downloading" && downloadProgress !== null && (
+                        <span className="status-pct">{downloadProgress}%</span>
                       )}
                     </div>
                     {(otaStep === "downloading" || otaStep === "installing") && (
@@ -2603,7 +2764,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="btn-dialog-primary"
-                  onClick={() => setShowUpdateCard(false)}
+                  onClick={dismissUpdateCard}
                 >
                   Got It
                 </button>
@@ -2612,7 +2773,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-dialog-secondary"
-                    onClick={() => setShowUpdateCard(false)}
+                    onClick={dismissUpdateCard}
                     disabled={otaStep === "complete"}
                   >
                     Later
@@ -2622,11 +2783,17 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="btn-dialog-primary is-complete"
-                      onClick={() => {
-                        window.location.reload();
-                      }}
+                      onClick={reloadExtensionPanel}
                     >
-                      Reloading...
+                      Reload Now
+                    </button>
+                  ) : !updateDownloadUrl ? (
+                    <button
+                      type="button"
+                      className="btn-dialog-primary"
+                      onClick={() => openExternalUrl(updateReleasePageUrl)}
+                    >
+                      Open Releases
                     </button>
                   ) : otaStep === "error" ? (
                     <button
@@ -3560,61 +3727,72 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {updateStatus !== "error" && (
-                  <div className="github-update-status">
-                    <div className={`status-left ${updateStatus === "available" ? "has-update" : ""}`}>
-                      <span className="status-dot-mini"></span>
-                      <span className="status-text" title={updateError || undefined}>
-                        {updateStatus === "checking" && "Querying GitHub API..."}
-                        {updateStatus === "available" && `New version available: v${latestVersion}!`}
-                        {updateStatus === "latest" && `FML Buddy is up to date (v${CURRENT_VERSION}).`}
-                        {updateStatus === "idle" && "Latest release tracked via GitHub repository."}
-                      </span>
-                    </div>
-
-                    {updateStatus === "available" && (
-                      <button
-                        type="button"
-                        className={`btn-download-update ${otaStep === "complete" ? "is-complete" : ""}`}
-                        onClick={
-                          otaStep === "complete"
-                            ? () => {
-                                if (csi && typeof csi.closeExtension === "function") {
-                                  csi.closeExtension();
-                                } else {
-                                  setShowDevModal(false);
-                                }
-                              }
-                            : applyOtaUpdate
-                        }
-                        disabled={isDownloadingUpdate || otaStep === "installing"}
-                        title={otaStep === "complete" ? "Close panel to complete update" : "Install update automatically over the air"}
-                      >
-                        {otaStep === "complete" ? (
-                          <>
-                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                              <polyline points="20 6 9 17 4 12"></polyline>
-                            </svg>
-                            <span>Close Panel</span>
-                          </>
-                        ) : (
-                          <>
-                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                            </svg>
-                            <span>
-                              {otaStep === "installing"
-                                ? "Installing OTA..."
-                                : isDownloadingUpdate
-                                ? (downloadProgress !== null ? `Downloading ${downloadProgress}%...` : "Downloading...")
-                                : "Update Now"}
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    )}
+                <div className="github-update-status">
+                  <div
+                    className={`status-left ${
+                      updateStatus === "available"
+                        ? "has-update"
+                        : updateStatus === "error"
+                        ? "has-error"
+                        : ""
+                    }`}
+                  >
+                    <span className="status-dot-mini"></span>
+                    <span className="status-text" title={updateError || undefined}>
+                      {updateStatus === "checking" && "Querying GitHub API..."}
+                      {updateStatus === "available" && `New version available: v${latestVersion}!`}
+                      {updateStatus === "latest" && `FML Buddy is up to date (v${CURRENT_VERSION}).`}
+                      {updateStatus === "error" && (updateError || "Unable to check for updates.")}
+                      {updateStatus === "idle" && "Latest release tracked via GitHub repository."}
+                    </span>
                   </div>
-                )}
+
+                  {updateStatus === "available" && (
+                    <button
+                      type="button"
+                      className={`btn-download-update ${otaStep === "complete" ? "is-complete" : ""}`}
+                      onClick={
+                        otaStep === "complete"
+                          ? reloadExtensionPanel
+                          : !updateDownloadUrl
+                          ? () => openExternalUrl(updateReleasePageUrl)
+                          : applyOtaUpdate
+                      }
+                      disabled={isDownloadingUpdate || otaStep === "installing"}
+                      title={
+                        otaStep === "complete"
+                          ? "Reload panel to launch the updated version"
+                          : !updateDownloadUrl
+                          ? "Open GitHub Releases page"
+                          : "Install update automatically over the air"
+                      }
+                    >
+                      {otaStep === "complete" ? (
+                        <>
+                          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="20 6 9 17 4 12"></polyline>
+                          </svg>
+                          <span>Reload Panel</span>
+                        </>
+                      ) : (
+                        <>
+                          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                          </svg>
+                          <span>
+                            {otaStep === "installing"
+                              ? "Installing OTA..."
+                              : isDownloadingUpdate
+                              ? (downloadProgress !== null ? `Downloading ${downloadProgress}%...` : "Downloading...")
+                              : !updateDownloadUrl
+                              ? "Open Releases"
+                              : "Update Now"}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -3798,7 +3976,9 @@ export const App: React.FC = () => {
                 <line x1="12" y1="15" x2="12" y2="3"></line>
               </svg>
               <span className="item-label">
-                {updateStatus === "available" ? `Update Available (v${latestVersion})` : "Check for Updates"}
+                {updateStatus === "available"
+                  ? `Update Available${latestVersion ? ` (v${latestVersion})` : ""}`
+                  : "Check for Updates"}
               </span>
             </span>
             {updateStatus === "available" && <span className="context-update-dot" />}

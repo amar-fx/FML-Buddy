@@ -40,7 +40,7 @@
 
 ## 🛠️ Installation
 
-1. Download **`FML Buddy.zxp`** from the [Releases](https://github.com/amarshafan-m/FML-Buddy/releases) page.
+1. Download **`FML Buddy.zxp`** from the [Releases](https://github.com/amar-fx/FML-Buddy/releases) page.
 2. Download free installer: [ZXP Installer](https://zxpinstaller.com/) or [Anastasiy’s Extension Manager](https://install.anastasiy.com/).
 3. Drag and drop **`FML Buddy.zxp`** into the installer.
 4. Launch Premiere Pro or After Effects.

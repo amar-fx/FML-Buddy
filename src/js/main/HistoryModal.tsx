@@ -16,7 +16,7 @@ interface HistoryModalProps {
   isMac?: boolean;
 }
 
-export const HistoryModal: React.FC<HistoryModalProps> = ({
+export const HistoryModal: React.FC<HistoryModalProps> = React.memo(({
   visible,
   onClose,
   history,
@@ -387,6 +387,6 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
       </div>
     </div>
   );
-};
+});
 
 export default HistoryModal;

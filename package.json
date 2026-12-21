@@ -1,7 +1,7 @@
 {
   "name": "com.fmlbuddy.com",
   "private": true,
-  "version": "1.0.4",
+  "version": "1.0.0",
   "author": "Amarshafan M",
   "type": "module",
   "scripts": {
@@ -18,7 +18,7 @@
     "install:permanent": "npm run build && node scripts/install-extension.js --copy"
   },
   "dependencies": {
-    "adm-zip": "^0.6.1",
+    "adm-zip": "0.5.10",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

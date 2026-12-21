@@ -26,6 +26,7 @@ const config: CEP_Config = {
     "--enable-nodejs",
     "--mixed-context",
     "--disable-site-isolation-trials",
+    "--allow-file-access-from-files",
   ],
   width: 780,
   height: 560,
