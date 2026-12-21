@@ -1310,16 +1310,6 @@ export const App: React.FC = () => {
       }
     } catch (e) {}
 
-    // 4. Fetch from secondary GitHub fallback CDN
-    try {
-      const fallbackUrl = `https://raw.githubusercontent.com/amarshafan/fml-fonts/main/${encodeURIComponent(font.fileName)}`;
-      const res2 = await fetch(fallbackUrl);
-      if (res2.ok) {
-        const buf = await res2.arrayBuffer();
-        return new Uint8Array(buf);
-      }
-    } catch (e) {}
-
     throw new Error(`Font file not found on system or server (${font.fileName})`);
   }, []);
 
